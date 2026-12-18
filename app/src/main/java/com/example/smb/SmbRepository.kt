@@ -1,0 +1,810 @@
+package com.example.smb
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import com.example.data.TrackEntity
+import com.example.lyrics.SmbLyricsExtractor
+import com.hierynomus.msdtyp.AccessMask
+import com.hierynomus.msfscc.FileAttributes
+import com.hierynomus.mssmb2.SMB2CreateDisposition
+import com.hierynomus.mssmb2.SMB2ShareAccess
+import com.hierynomus.smbj.SMBClient
+import com.hierynomus.smbj.SmbConfig
+import com.hierynomus.smbj.auth.AuthenticationContext
+import com.hierynomus.smbj.connection.Connection
+import com.hierynomus.smbj.session.Session
+import com.hierynomus.smbj.share.DiskShare
+import com.rapid7.client.dcerpc.mssrvs.ServerService
+import com.rapid7.client.dcerpc.transport.SMBTransportFactories
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Collections
+import java.util.EnumSet
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.CRC32
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+
+data class SmbCredentials(
+  val username: String = "",
+  val password: String = "",
+  val domain: String = "",
+  val useGuest: Boolean = true,
+)
+
+data class SmbDirectoryItem(
+  val name: String,
+  val relativePath: String,
+  val isDirectory: Boolean,
+  val sizeBytes: Long = 0L,
+  val isAudioFile: Boolean = false,
+)
+
+data class FolderScanTarget(
+  val host: String,
+  val displayName: String,
+  val port: Int = 445,
+  val shareName: String,
+  val relativePath: String,
+  val label: String,
+) {
+  val folderKey: String
+    get() = SmbRepository.buildFolderKey(host, port, shareName, relativePath)
+}
+
+data class ScanProgress(
+  val foldersVisited: Int = 0,
+  val audioFilesFound: Int = 0,
+  val currentFolder: String = "",
+  val isFinalizing: Boolean = false,
+)
+
+class SmbRepository(private val context: Context) {
+
+  private data class ShareKey(val host: String, val port: Int, val shareName: String)
+
+  private class PooledShare(
+    val connection: Connection,
+    val session: Session,
+    val diskShare: DiskShare,
+  ) {
+    fun isHealthy(): Boolean =
+      try {
+        connection.isConnected && session.connection.isConnected && diskShare.isConnected
+      } catch (_: Throwable) {
+        false
+      }
+
+    fun closeQuietly() {
+      try {
+        diskShare.close()
+      } catch (_: Throwable) {
+      }
+      try {
+        session.close()
+      } catch (_: Throwable) {
+      }
+      try {
+        connection.close()
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  private val credentialsByHost = ConcurrentHashMap<String, SmbCredentials>()
+  private val coverHashCache = ConcurrentHashMap<String, String>()
+  private val sharePoolLock = Any()
+  private val sharePool = HashMap<ShareKey, PooledShare>()
+
+  // soTimeout = 0 prevents SMBJ's PacketReader thread from throwing SocketTimeoutException
+  // after 25s of idle/paused playback; request timeout = 6s ensures dead sockets recover fast.
+  private val smbjConfig: SmbConfig =
+    SmbConfig.builder()
+      .withTimeout(6, TimeUnit.SECONDS)
+      .withSoTimeout(0, TimeUnit.MILLISECONDS)
+      .build()
+
+  @Volatile private var sharedClient: SMBClient = SMBClient(smbjConfig)
+
+  private val artworkDir: File by lazy {
+    File(context.filesDir, "artwork").apply { mkdirs() }
+  }
+
+  private val lyricsDir: File by lazy {
+    File(context.filesDir, "lyrics").apply { mkdirs() }
+  }
+
+  fun setCredentials(host: String, credentials: SmbCredentials) {
+    credentialsByHost[host] = credentials
+    invalidateHost(host)
+  }
+
+  fun getCredentials(host: String): SmbCredentials = credentialsByHost[host] ?: SmbCredentials()
+
+  fun createClient(): SMBClient = SMBClient(smbjConfig)
+
+  private fun getOrCreateClient(): SMBClient = sharedClient
+
+  /**
+   * Acquires a pooled, authenticated [DiskShare] for rapid track transitions and playback.
+   * Re-establishes the connection transparently if the underlying socket has dropped.
+   */
+  fun acquireDiskShare(host: String, port: Int = 445, shareName: String): DiskShare {
+    val key = ShareKey(host, port, shareName)
+    synchronized(sharePoolLock) {
+      val existing = sharePool[key]
+      if (existing != null && existing.isHealthy()) {
+        return existing.diskShare
+      }
+      existing?.closeQuietly()
+      sharePool.remove(key)
+
+      val client = getOrCreateClient()
+      val connection = client.connect(host, port)
+      try {
+        val session = authenticate(connection, host)
+        val share =
+          session.connectShare(shareName) as? DiskShare
+            ?: run {
+              session.close()
+              connection.close()
+              error("Share '$shareName' is not a disk share")
+            }
+        sharePool[key] = PooledShare(connection, session, share)
+        return share
+      } catch (e: Throwable) {
+        try {
+          connection.close()
+        } catch (_: Throwable) {
+        }
+        throw e
+      }
+    }
+  }
+
+  fun invalidateShare(host: String, port: Int = 445, shareName: String) {
+    val key = ShareKey(host, port, shareName)
+    synchronized(sharePoolLock) {
+      sharePool.remove(key)?.closeQuietly()
+    }
+  }
+
+  fun invalidateHost(host: String) {
+    synchronized(sharePoolLock) {
+      val toClose = sharePool.entries.filter { it.key.host == host }
+      toClose.forEach { entry ->
+        entry.value.closeQuietly()
+        sharePool.remove(entry.key)
+      }
+    }
+  }
+
+  fun authenticate(connection: Connection, host: String): Session {
+    val creds = getCredentials(host)
+    if (!creds.useGuest && creds.username.isNotBlank()) {
+      return connection.authenticate(
+        AuthenticationContext(creds.username, creds.password.toCharArray(), creds.domain)
+      )
+    }
+    return try {
+      connection.authenticate(AuthenticationContext.guest())
+    } catch (_: Exception) {
+      connection.authenticate(AuthenticationContext.anonymous())
+    }
+  }
+
+  suspend fun listShares(host: String, port: Int = 445): Result<List<String>> =
+    withContext(Dispatchers.IO) {
+      try {
+        createClient().use { client ->
+          client.connect(host, port).use { connection ->
+            authenticate(connection, host).use { session ->
+              val transport = SMBTransportFactories.SRVSVC.getTransport(session)
+              val serverService = ServerService(transport)
+              val shares =
+                serverService.shares0
+                  .mapNotNull { it.netName?.trim() }
+                  .filter { name ->
+                    name.isNotBlank() &&
+                      !name.endsWith("$") &&
+                      !name.equals("print$", ignoreCase = true)
+                  }
+                  .distinct()
+                  .sortedBy { it.lowercase(Locale.ROOT) }
+              Result.success(shares)
+            }
+          }
+        }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        Result.failure(e)
+      }
+    }
+
+  suspend fun listDirectory(
+    host: String,
+    port: Int = 445,
+    shareName: String,
+    relativePath: String,
+  ): Result<List<SmbDirectoryItem>> =
+    withContext(Dispatchers.IO) {
+      try {
+        val items =
+          withPooledShareRetry(host, port, shareName) { diskShare ->
+            val normalizedPath = normalizeSmbPath(relativePath)
+            diskShare.list(normalizedPath)
+              .asSequence()
+              .filter { it.fileName != "." && it.fileName != ".." }
+              .map { info ->
+                val isDir =
+                  (info.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value) != 0L
+                val childPath =
+                  if (normalizedPath.isEmpty()) info.fileName
+                  else "$normalizedPath\\${info.fileName}"
+                SmbDirectoryItem(
+                  name = info.fileName,
+                  relativePath = childPath,
+                  isDirectory = isDir,
+                  sizeBytes = info.endOfFile,
+                  isAudioFile = !isDir && isSupportedAudio(info.fileName),
+                )
+              }
+              .filter { it.isDirectory || it.isAudioFile }
+              .sortedWith(
+                compareByDescending<SmbDirectoryItem> { it.isDirectory }
+                  .thenBy { it.name.lowercase(Locale.ROOT) }
+              )
+              .toList()
+          }
+        Result.success(items)
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        Result.failure(e)
+      }
+    }
+
+  private inline fun <T> withPooledShareRetry(
+    host: String,
+    port: Int,
+    shareName: String,
+    block: (DiskShare) -> T,
+  ): T {
+    return try {
+      block(acquireDiskShare(host, port, shareName))
+    } catch (_: Exception) {
+      invalidateShare(host, port, shareName)
+      block(acquireDiskShare(host, port, shareName))
+    }
+  }
+
+  suspend fun scanFolderRecursively(
+    host: String,
+    port: Int = 445,
+    shareName: String,
+    rootPath: String,
+    onProgress: (ScanProgress) -> Unit,
+  ): Result<DeduplicationResult> =
+    scanFoldersRecursively(
+      targets =
+        listOf(
+          FolderScanTarget(
+            host = host,
+            displayName = host,
+            port = port,
+            shareName = shareName,
+            relativePath = rootPath,
+            label = "$shareName/$rootPath",
+          )
+        ),
+      onProgress = onProgress,
+    )
+
+  suspend fun scanFoldersRecursively(
+    targets: List<FolderScanTarget>,
+    onProgress: (ScanProgress) -> Unit,
+  ): Result<DeduplicationResult> =
+    withContext(Dispatchers.IO) {
+      try {
+        val candidates = Collections.synchronizedList(mutableListOf<ScannedTrackCandidate>())
+        val scanSemaphore = Semaphore(permits = 4)
+        var foldersVisited = 0
+        val completedTracks = AtomicInteger(0)
+
+        createClient().use { client ->
+          val byHostPort = targets.groupBy { it.host to it.port }
+          for ((hostPort, hostTargets) in byHostPort) {
+            val (host, port) = hostPort
+            client.connect(host, port).use { connection ->
+              authenticate(connection, host).use { session ->
+                val byShare = hostTargets.groupBy { it.shareName }
+                for ((shareName, shareTargets) in byShare) {
+                  val share =
+                    session.connectShare(shareName) as? DiskShare
+                      ?: error("Share '$shareName' is not a disk share")
+                  share.use { diskShare ->
+                    for (target in shareTargets) {
+                      val folderKey = target.folderKey
+                      val queue = ArrayDeque<String>()
+                      queue.add(normalizeSmbPath(target.relativePath))
+
+                      while (queue.isNotEmpty()) {
+                        currentCoroutineContext().ensureActive()
+                        val currentDir = queue.removeFirst()
+                        foldersVisited++
+                        val displayDir =
+                          currentDir.replace('\\', '/').ifBlank { shareName }
+                        onProgress(
+                          ScanProgress(
+                            foldersVisited = foldersVisited,
+                            audioFilesFound = completedTracks.get(),
+                            currentFolder = displayDir,
+                          )
+                        )
+
+                        val entries =
+                          try {
+                            diskShare.list(currentDir)
+                          } catch (_: Exception) {
+                            continue
+                          }
+
+                        val subdirs = mutableListOf<String>()
+                        val audioEntries = mutableListOf<Pair<String, Long>>()
+                        val lrcByStem = HashMap<String, String>()
+                        var folderCoverPath: String? = null
+
+                        for (entry in entries) {
+                          val name = entry.fileName
+                          if (name == "." || name == "..") continue
+                          val isDir =
+                            (entry.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value) != 0L
+                          val childPath =
+                            if (currentDir.isEmpty()) name else "$currentDir\\$name"
+                          if (isDir) {
+                            subdirs.add(childPath)
+                          } else if (isSupportedAudio(name)) {
+                            audioEntries.add(childPath to entry.endOfFile)
+                          } else if (name.lowercase(Locale.ROOT).endsWith(".lrc")) {
+                            val stem = name.substringBeforeLast('.').lowercase(Locale.ROOT)
+                            lrcByStem[stem] = childPath
+                          } else if (folderCoverPath == null && isCoverImage(name)) {
+                            folderCoverPath = childPath
+                          }
+                        }
+
+                        subdirs.sortBy { it.lowercase(Locale.ROOT) }
+                        queue.addAll(subdirs)
+
+                        val cachedFolderArtPath =
+                          if (folderCoverPath != null && audioEntries.isNotEmpty()) {
+                            cacheFolderCover(diskShare, folderCoverPath)
+                          } else {
+                            null
+                          }
+
+                        if (audioEntries.isNotEmpty()) {
+                          val folderCandidates =
+                            coroutineScope {
+                              audioEntries
+                                .map { (filePath, sizeBytes) ->
+                                  async(Dispatchers.IO) {
+                                    scanSemaphore.withPermit {
+                                      currentCoroutineContext().ensureActive()
+                                      val audioName = filePath.substringAfterLast('\\')
+                                      val stem = audioName.substringBeforeLast('.').lowercase(Locale.ROOT)
+                                      val sidecarLrc = lrcByStem[stem]
+                                      val candidate =
+                                        extractTrackCandidate(
+                                          diskShare = diskShare,
+                                          host = host,
+                                          port = port,
+                                          shareName = shareName,
+                                          filePath = filePath,
+                                          sizeBytes = sizeBytes,
+                                          folderFallbackArt = cachedFolderArtPath,
+                                          sidecarLrcPath = sidecarLrc,
+                                          sourceFolderKey = folderKey,
+                                        )
+                                      val totalNow = completedTracks.incrementAndGet()
+                                      if (totalNow % 8 == 0) {
+                                        onProgress(
+                                          ScanProgress(
+                                            foldersVisited = foldersVisited,
+                                            audioFilesFound = totalNow,
+                                            currentFolder = displayDir,
+                                          )
+                                        )
+                                      }
+                                      candidate
+                                    }
+                                  }
+                                }
+                                .awaitAll()
+                            }
+                          candidates.addAll(folderCandidates)
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        onProgress(
+          ScanProgress(
+            foldersVisited = 0,
+            audioFilesFound = candidates.size,
+            currentFolder = "",
+            isFinalizing = true,
+          )
+        )
+        Result.success(TrackDeduplicator.deduplicate(candidates))
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        Result.failure(e)
+      }
+    }
+
+  private fun extractTrackCandidate(
+    diskShare: DiskShare,
+    host: String,
+    port: Int,
+    shareName: String,
+    filePath: String,
+    sizeBytes: Long,
+    folderFallbackArt: String?,
+    sidecarLrcPath: String?,
+    sourceFolderKey: String,
+  ): ScannedTrackCandidate {
+    val fileName = filePath.substringAfterLast('\\')
+    val parentFolder = filePath.substringBeforeLast('\\', "").substringAfterLast('\\')
+
+    var rawTitle: String? = null
+    var rawArtist: String? = null
+    var rawAlbum: String? = null
+    var durationMs = 0L
+    var embeddedArtPath: String? = null
+    var savedLyricsPath: String? = null
+
+    if (sidecarLrcPath != null) {
+      savedLyricsPath = cacheSmbTextLyrics(diskShare, host, shareName, filePath, sidecarLrcPath)
+    }
+
+    val retriever = MediaMetadataRetriever()
+    try {
+      val smbFile =
+        diskShare.openFile(
+          filePath,
+          EnumSet.of(AccessMask.GENERIC_READ),
+          null,
+          SMB2ShareAccess.ALL,
+          SMB2CreateDisposition.FILE_OPEN,
+          null,
+        )
+      SmbMediaDataSource(smbFile, sizeBytes).use { dataSource ->
+        retriever.setDataSource(dataSource)
+        rawTitle = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim()
+        rawArtist =
+          (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+              ?: retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST))
+            ?.trim()
+        rawAlbum = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)?.trim()
+        durationMs =
+          retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+            ?: 0L
+        val pic = retriever.embeddedPicture
+        if (pic != null && pic.isNotEmpty()) {
+          val artKey =
+            if (!rawAlbum.isNullOrBlank() && !rawArtist.isNullOrBlank()) {
+              "album:${rawArtist.lowercase()}|${rawAlbum.lowercase()}"
+            } else {
+              "track:$host/$shareName/$filePath"
+            }
+          embeddedArtPath = saveCompressedArtwork(artKey, pic)
+        }
+        if (savedLyricsPath == null) {
+          val embeddedLyrics = SmbLyricsExtractor.extractEmbeddedLyrics(dataSource, fileName)
+          if (!embeddedLyrics.isNullOrBlank()) {
+            savedLyricsPath = saveLyricsText("track:$host/$shareName/$filePath", embeddedLyrics)
+          }
+        }
+      }
+    } catch (_: Exception) {
+    } finally {
+      try {
+        retriever.release()
+      } catch (_: Exception) {
+      }
+    }
+
+    val hasTagTitle = !rawTitle.isNullOrBlank()
+    val hasTagArtist = !rawArtist.isNullOrBlank()
+    val finalTitle =
+      if (hasTagTitle) rawTitle!! else TrackDeduplicator.cleanTitleFromFilename(fileName)
+    val finalArtist = if (hasTagArtist) rawArtist!! else "Unknown Artist"
+    val finalAlbum =
+      if (!rawAlbum.isNullOrBlank()) rawAlbum!!
+      else parentFolder.ifBlank { shareName }
+
+    return ScannedTrackCandidate(
+      smbUri = buildSmbUri(host, port, shareName, filePath),
+      host = host,
+      port = port,
+      shareName = shareName,
+      relativePath = filePath,
+      fileName = fileName,
+      title = finalTitle,
+      artist = finalArtist,
+      album = finalAlbum,
+      hasTagTitle = hasTagTitle,
+      hasTagArtist = hasTagArtist,
+      durationMs = durationMs,
+      fileSizeBytes = sizeBytes,
+      artworkPath = embeddedArtPath ?: folderFallbackArt,
+      sourceFolderKey = sourceFolderKey,
+      lyricsPath = savedLyricsPath,
+    )
+  }
+
+  /**
+   * Lazily checks for sidecar .lrc or embedded lyrics when playing an already-scanned track
+   * whose [TrackEntity.lyricsPath] is not yet populated.
+   */
+  suspend fun fetchLyricsForTrack(track: TrackEntity): String? =
+    withContext(Dispatchers.IO) {
+      val cacheKey = "track:${track.host}/${track.shareName}/${track.relativePath}"
+      val existingFile = File(lyricsDir, "${sha256(cacheKey)}.lrc")
+      if (existingFile.exists() && existingFile.length() > 0L) {
+        return@withContext existingFile.absolutePath
+      }
+
+      try {
+        withPooledShareRetry(track.host, track.port, track.shareName) { diskShare ->
+          // 1. Check sidecar .lrc file next to the audio file
+          val dotIdx = track.relativePath.lastIndexOf('.')
+          if (dotIdx > 0) {
+            val lrcCandidate = track.relativePath.substring(0, dotIdx) + ".lrc"
+            val sidecarSaved =
+              cacheSmbTextLyrics(
+                diskShare = diskShare,
+                host = track.host,
+                shareName = track.shareName,
+                audioRelativePath = track.relativePath,
+                lrcPath = lrcCandidate,
+              )
+            if (sidecarSaved != null) return@withPooledShareRetry sidecarSaved
+          }
+
+          // 2. Check embedded tags (FLAC / ID3v2 USLT+SYLT / OGG / M4A)
+          val smbFile =
+            diskShare.openFile(
+              track.relativePath,
+              EnumSet.of(AccessMask.GENERIC_READ),
+              null,
+              SMB2ShareAccess.ALL,
+              SMB2CreateDisposition.FILE_OPEN,
+              null,
+            )
+          val size = smbFile.fileInformation.standardInformation.endOfFile
+          SmbMediaDataSource(smbFile, size).use { ds ->
+            val text = SmbLyricsExtractor.extractEmbeddedLyrics(ds, track.fileName)
+            if (!text.isNullOrBlank()) {
+              return@withPooledShareRetry saveLyricsText(cacheKey, text)
+            }
+          }
+          null
+        }
+      } catch (_: Throwable) {
+        null
+      }
+    }
+
+  private fun cacheSmbTextLyrics(
+    diskShare: DiskShare,
+    host: String,
+    shareName: String,
+    audioRelativePath: String,
+    lrcPath: String,
+  ): String? {
+    val cacheKey = "track:$host/$shareName/$audioRelativePath"
+    val targetFile = File(lyricsDir, "${sha256(cacheKey)}.lrc")
+    if (targetFile.exists() && targetFile.length() > 0L) return targetFile.absolutePath
+
+    return try {
+      diskShare.openFile(
+        lrcPath,
+        EnumSet.of(AccessMask.GENERIC_READ),
+        null,
+        SMB2ShareAccess.ALL,
+        SMB2CreateDisposition.FILE_OPEN,
+        null,
+      ).use { smbFile ->
+        val size = smbFile.fileInformation.standardInformation.endOfFile
+        if (size <= 0 || size > 512_000) return null
+        val bytes = ByteArray(size.toInt())
+        var readTotal = 0
+        while (readTotal < bytes.size) {
+          val chunkLen = minOf(65536, bytes.size - readTotal)
+          val read = smbFile.read(bytes, readTotal.toLong(), 0, chunkLen)
+          if (read <= 0) break
+          readTotal += read
+        }
+        val text = decodeTextAuto(bytes, readTotal)
+        if (text.isBlank()) null else saveLyricsText(cacheKey, text)
+      }
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun decodeTextAuto(bytes: ByteArray, length: Int): String {
+    if (length >= 2) {
+      val b0 = bytes[0].toInt() and 0xFF
+      val b1 = bytes[1].toInt() and 0xFF
+      if (b0 == 0xFF && b1 == 0xFE) {
+        return String(bytes, 2, length - 2, StandardCharsets.UTF_16LE)
+      }
+      if (b0 == 0xFE && b1 == 0xFF) {
+        return String(bytes, 2, length - 2, StandardCharsets.UTF_16BE)
+      }
+    }
+    if (length >= 3 &&
+      (bytes[0].toInt() and 0xFF) == 0xEF &&
+      (bytes[1].toInt() and 0xFF) == 0xBB &&
+      (bytes[2].toInt() and 0xFF) == 0xBF
+    ) {
+      return String(bytes, 3, length - 3, StandardCharsets.UTF_8)
+    }
+    return String(bytes, 0, length, StandardCharsets.UTF_8)
+  }
+
+  private fun saveLyricsText(cacheKey: String, text: String): String? {
+    val targetFile = File(lyricsDir, "${sha256(cacheKey)}.lrc")
+    return try {
+      targetFile.writeText(text, StandardCharsets.UTF_8)
+      targetFile.absolutePath
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun cacheFolderCover(diskShare: DiskShare, coverPath: String): String? {
+    val key = "folder:${diskShare.smbPath}|$coverPath"
+    val targetFile = File(artworkDir, "${sha256(key)}.jpg")
+    if (targetFile.exists()) return targetFile.absolutePath
+
+    return try {
+      diskShare.openFile(
+        coverPath,
+        EnumSet.of(AccessMask.GENERIC_READ),
+        null,
+        SMB2ShareAccess.ALL,
+        SMB2CreateDisposition.FILE_OPEN,
+        null,
+      ).use { smbFile ->
+        val size = smbFile.fileInformation.standardInformation.endOfFile
+        if (size <= 0 || size > 8_000_000) return null
+        val bytes = ByteArray(size.toInt())
+        var readTotal = 0
+        while (readTotal < bytes.size) {
+          val chunk = ByteArray(minOf(65536, bytes.size - readTotal))
+          val read = smbFile.read(chunk, readTotal.toLong())
+          if (read <= 0) break
+          System.arraycopy(chunk, 0, bytes, readTotal, read)
+          readTotal += read
+        }
+        saveCompressedArtwork(key, bytes)
+      }
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun saveCompressedArtwork(cacheKey: String, rawBytes: ByteArray): String? {
+    val crc = CRC32().apply { update(rawBytes) }.value
+    val contentSig = "${rawBytes.size}:$crc"
+    coverHashCache[contentSig]?.let { cachedPath ->
+      if (File(cachedPath).exists()) return cachedPath
+    }
+
+    val targetFile = File(artworkDir, "${sha256(cacheKey)}.jpg")
+    if (targetFile.exists()) {
+      coverHashCache[contentSig] = targetFile.absolutePath
+      return targetFile.absolutePath
+    }
+
+    return try {
+      val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
+      val maxDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
+      var sampleSize = 1
+      while (maxDim / sampleSize > 720) {
+        sampleSize *= 2
+      }
+      val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+      val bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+        ?: return null
+      val outStream = ByteArrayOutputStream()
+      bitmap.compress(Bitmap.CompressFormat.JPEG, 86, outStream)
+      bitmap.recycle()
+
+      val tempFile = File(artworkDir, "${targetFile.name}.${Thread.currentThread().id}.tmp")
+      FileOutputStream(tempFile).use { fos ->
+        fos.write(outStream.toByteArray())
+      }
+      if (!targetFile.exists()) {
+        tempFile.renameTo(targetFile)
+      } else {
+        tempFile.delete()
+      }
+      val resolvedPath = targetFile.absolutePath
+      coverHashCache[contentSig] = resolvedPath
+      resolvedPath
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun sha256(input: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
+    return digest.joinToString("") { "%02x".format(it) }.take(24)
+  }
+
+  companion object {
+    private val AUDIO_EXTENSIONS =
+      setOf("mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma", "alac", "aiff", "ape", "wv")
+
+    private val COVER_FILENAMES =
+      setOf("cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "front.png", "album.jpg", "albumart.jpg")
+
+    fun isSupportedAudio(fileName: String): Boolean {
+      val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+      return ext in AUDIO_EXTENSIONS
+    }
+
+    fun isCoverImage(fileName: String): Boolean =
+      fileName.lowercase(Locale.ROOT) in COVER_FILENAMES
+
+    fun normalizeSmbPath(path: String): String =
+      path.replace('/', '\\').trim('\\')
+
+    fun buildFolderKey(host: String, port: Int, shareName: String, relativePath: String): String {
+      val norm = normalizeSmbPath(relativePath)
+      return "$host:$port/$shareName/$norm"
+    }
+
+    fun buildSmbUri(host: String, port: Int, shareName: String, relativePath: String): String {
+      val cleanPath = relativePath.replace('\\', '/').trimStart('/')
+      val segments = cleanPath.split('/').filter { it.isNotEmpty() }
+      return Uri.Builder()
+        .scheme("smb")
+        .encodedAuthority("$host:$port")
+        .appendPath(shareName)
+        .apply { segments.forEach { appendPath(it) } }
+        .build()
+        .toString()
+    }
+  }
+}

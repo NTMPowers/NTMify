@@ -1,0 +1,6 @@
+{
+  "name": "NTMify",
+  "description": "Minimalist TrueNAS SMB music player with ZeroConfig discovery, true-random playback, and DeX landscape UI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

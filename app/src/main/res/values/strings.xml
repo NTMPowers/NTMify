@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">NTMify</string>
+    <string name="nav_player">Player</string>
+    <string name="nav_playlists">Playlists</string>
+    <string name="nav_nas">NAS</string>
+    <string name="action_rerandomize">Randomize</string>
+    <string name="action_random_on">Random</string>
+    <string name="action_sequential">In Order</string>
+    <string name="action_keep_screen_on">Keep Screen On</string>
+    <string name="action_remove_song">Remove from playlist</string>
+    <string name="action_undo">Undo</string>
+    <string name="action_scan_folder">Create Playlist</string>
+    <string name="action_add_to_playlist">Add to Playlist</string>
+    <string name="action_rescan">Rescan LAN</string>
+    <string name="action_manual_host">Connect by IP</string>
+    <string name="action_theme_toggle">Switch theme</string>
+    <string name="action_lyrics">Timed lyrics</string>
+    <string name="action_manage_folders">Manage folders</string>
+    <string name="action_fullscreen">Toggle fullscreen</string>
+    <string name="empty_playlist_title">No playlists yet</string>
+    <string name="empty_playlist_subtitle">Browse your TrueNAS server in the NAS tab and pick a music folder to create your first randomized playlist.</string>
+    <string name="empty_nas_title">Searching local network…</string>
+    <string name="empty_nas_subtitle">Looking for SMB servers via ZeroConfig. You can also connect by IP or hostname if your NAS is on another subnet.</string>
+</resources>
