@@ -242,5 +242,139 @@ class ExampleRobolectricTest {
     // Tapping metadata text toggles back to album art
     composeTestRule.onNodeWithTag("track_metadata_lyrics_toggle").performClick()
     composeTestRule.onNodeWithTag("synced_lyrics_panel").assertDoesNotExist()
+
+    // Verify playlist selector chip omits redundant "Random" / "In order" suffix
+    composeTestRule.onNodeWithText("Random", substring = true).let {
+      composeTestRule.onNodeWithText("• Random", substring = true).assertDoesNotExist()
+      composeTestRule.onNodeWithText("• In order", substring = true).assertDoesNotExist()
+    }
+    composeTestRule.onNodeWithText("2 tracks").assertIsDisplayed()
+  }
+
+  @OptIn(ExperimentalTestApi::class)
+  @Test
+  fun `filter DirectionDown requests focus on now playing track`() {
+    var focusNowPlayingCalls = 0
+    val sampleTracks =
+      (1..30).map { i ->
+        TrackEntity(
+          id = i.toLong(),
+          playlistId = 1L,
+          smbUri = "file:///storage/emulated/0/Music/track$i.flac",
+          host = "primary",
+          port = 0,
+          shareName = "Internal storage",
+          relativePath = "Music/track$i.flac",
+          fileName = "track$i.flac",
+          title = "Track $i",
+          artist = "Artist $i",
+          album = "Album",
+          hasTagTitle = true,
+          hasTagArtist = true,
+          durationMs = 180_000L,
+          fileSizeBytes = 10_000_000L,
+          artworkPath = null,
+          originalOrder = i,
+          playOrder = i,
+          sourceType = SourceType.LOCAL.name,
+          sourceId = "primary",
+        )
+      }
+    val uiState =
+      NtmifyUiState(
+        playlists =
+          listOf(
+            PlaylistSummary(
+              id = 1L,
+              name = "Mix",
+              sourceLabel = "Local",
+              isRandomMode = true,
+              createdAt = 0L,
+              trackCount = sampleTracks.size,
+            )
+          ),
+        activePlaylist = PlaylistEntity(id = 1L, name = "Mix", sourceLabel = "Local", isRandomMode = true),
+        queueTracks = sampleTracks,
+        filteredQueueTracks = sampleTracks,
+        currentTrack = sampleTracks[19],
+        playback = PlaybackState(isConnected = true, isPlaying = true, currentTrackId = 20L),
+        isReady = true,
+      )
+
+    composeTestRule.setContent {
+      NtmifyTheme(darkTheme = false) {
+        PlayerAndQueuePane(
+          uiState = uiState,
+          progressFlow = MutableStateFlow(PlaybackProgress(positionMs = 10_000L, durationMs = 180_000L)),
+          lyricsFlow = MutableStateFlow(ParsedLyrics(emptyList(), isSynced = false)),
+          onSelectPlaylist = {},
+          onPlayTrack = {},
+          onTogglePlayPause = {},
+          onSkipNext = {},
+          onSkipPrevious = {},
+          onSeekTo = {},
+          onRerandomize = {},
+          onToggleRandomMode = {},
+          onCycleRepeat = {},
+          onRemoveTrack = {},
+          onRemoveCurrentTrack = {},
+          onSearchQueryChange = {},
+          onCommitSearchFilter = {},
+          onClearSearchFilter = {},
+          onBrowseNasClick = {},
+          onRequestFocusNowPlaying = { focusNowPlayingCalls++ },
+        )
+      }
+    }
+
+    composeTestRule.onNodeWithTag("queue_filter_input")
+      .assertIsDisplayed()
+      .requestFocus()
+      .performKeyInput { pressKey(Key.DirectionDown) }
+
+    assertEquals(1, focusNowPlayingCalls)
+  }
+
+  @Test
+  fun `playlists pane omits Browse files header button and Play button while keeping Now playing`() {
+    val playlists =
+      listOf(
+        PlaylistSummary(
+          id = 1L,
+          name = "Evening Chill",
+          sourceLabel = "Local",
+          isRandomMode = true,
+          createdAt = 0L,
+          trackCount = 12,
+        ),
+        PlaylistSummary(
+          id = 2L,
+          name = "Morning Jazz",
+          sourceLabel = "File share",
+          isRandomMode = true,
+          createdAt = 0L,
+          trackCount = 8,
+        ),
+      )
+
+    composeTestRule.setContent {
+      NtmifyTheme(darkTheme = false) {
+        com.example.ui.screens.PlaylistsPane(
+          playlists = playlists,
+          activePlaylistId = 1L,
+          onSelectPlaylist = {},
+          onManageFolders = {},
+          onCreatePlaylist = {},
+          onRenamePlaylist = { _, _ -> },
+          onDeletePlaylist = {},
+          onBrowseNasClick = {},
+        )
+      }
+    }
+
+    composeTestRule.onNodeWithText("Browse files").assertDoesNotExist()
+    composeTestRule.onNodeWithText("Play").assertDoesNotExist()
+    composeTestRule.onNodeWithTag("playlist_now_playing_1", useUnmergedTree = true).assertIsDisplayed()
+    composeTestRule.onNodeWithText("Now playing").assertIsDisplayed()
   }
 }

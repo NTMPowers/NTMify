@@ -148,6 +148,19 @@ class MainActivity : ComponentActivity() {
 
   override fun onDestroy() {
     cancelPendingScanKey()
+    if (isFinishing && !isChangingConfigurations) {
+      runCatching {
+        app.playbackController.pause()
+        app.playbackController.release()
+      }
+      runCatching {
+        stopService(android.content.Intent(this, com.example.playback.NtmifyPlaybackService::class.java))
+      }
+      android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+        { android.os.Process.killProcess(android.os.Process.myPid()) },
+        120L,
+      )
+    }
     super.onDestroy()
   }
 

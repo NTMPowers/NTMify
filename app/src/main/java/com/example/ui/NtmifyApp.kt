@@ -71,6 +71,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.SourceType
 import com.example.data.ThemeMode
 import com.example.lyrics.ParsedLyrics
 import com.example.playback.NtmifyPlaybackService
@@ -159,19 +160,47 @@ fun NtmifyApp(
   val filterFocusRequester = remember { FocusRequester() }
   val playPauseFocusRequester = remember { FocusRequester() }
   var focusNowPlayingTrigger by remember { mutableIntStateOf(0) }
+  var focusPlayPauseTrigger by remember { mutableIntStateOf(0) }
+  var focusFirstPlaylistTrigger by remember { mutableIntStateOf(0) }
+  var focusFirstFileTrigger by remember { mutableIntStateOf(0) }
 
   val onDpadRightFromTopRail: () -> Boolean = {
-    if (isTv && uiState.destination == AppDestination.PLAYER && uiState.queueTracks.isNotEmpty()) {
-      runCatching { filterFocusRequester.requestFocus() }.isSuccess
-    } else {
+    if (!isTv) {
       false
+    } else {
+      when (uiState.destination) {
+        AppDestination.PLAYER ->
+          if (uiState.queueTracks.isNotEmpty()) {
+            runCatching { filterFocusRequester.requestFocus() }.isSuccess
+          } else {
+            false
+          }
+        AppDestination.PLAYLISTS -> {
+          focusFirstPlaylistTrigger++
+          true
+        }
+        AppDestination.NAS -> {
+          focusFirstFileTrigger++
+          true
+        }
+      }
     }
   }
   val onDpadRightFromBottomRail: () -> Boolean = {
-    if (isTv && uiState.destination == AppDestination.PLAYER) {
-      runCatching { playPauseFocusRequester.requestFocus() }.isSuccess
-    } else {
+    if (!isTv) {
       false
+    } else {
+      when (uiState.destination) {
+        AppDestination.PLAYER -> runCatching { playPauseFocusRequester.requestFocus() }.isSuccess
+        AppDestination.PLAYLISTS -> {
+          focusFirstPlaylistTrigger++
+          true
+        }
+        AppDestination.NAS -> {
+          focusFirstFileTrigger++
+          true
+        }
+      }
     }
   }
 
@@ -188,8 +217,8 @@ fun NtmifyApp(
     viewModel.setDestination(AppDestination.PLAYER)
   }
 
-  // On TV root screen: first Back shows confirmation box, second Back closes & kills the app
-  BackHandler(enabled = isTv && uiState.destination == AppDestination.PLAYER) {
+  // On root screen (phone, DeX, or TV): first Back shows confirmation box, second Back closes & kills the app
+  BackHandler(enabled = uiState.destination == AppDestination.PLAYER) {
     if (showExitConfirm) {
       showExitConfirm = false
       runCatching {
@@ -249,7 +278,10 @@ fun NtmifyApp(
                   ) {
                     NtmifyRailItem(
                       selected = uiState.destination == AppDestination.PLAYER,
-                      onClick = { viewModel.setDestination(AppDestination.PLAYER) },
+                      onClick = {
+                        viewModel.setDestination(AppDestination.PLAYER)
+                        if (isTv) focusPlayPauseTrigger++
+                      },
                       iconRes = R.drawable.ic_library_music,
                       label = stringResource(R.string.nav_player),
                       onMoveRight = onDpadRightFromTopRail,
@@ -257,7 +289,10 @@ fun NtmifyApp(
                     )
                     NtmifyRailItem(
                       selected = uiState.destination == AppDestination.PLAYLISTS,
-                      onClick = { viewModel.setDestination(AppDestination.PLAYLISTS) },
+                      onClick = {
+                        viewModel.setDestination(AppDestination.PLAYLISTS)
+                        if (isTv) focusFirstPlaylistTrigger++
+                      },
                       iconRes = R.drawable.ic_queue_music,
                       label = stringResource(R.string.nav_playlists),
                       onMoveRight = onDpadRightFromTopRail,
@@ -265,7 +300,15 @@ fun NtmifyApp(
                     )
                     NtmifyRailItem(
                       selected = uiState.destination == AppDestination.NAS,
-                      onClick = { viewModel.setDestination(AppDestination.NAS) },
+                      onClick = {
+                        viewModel.setDestination(AppDestination.NAS)
+                        if (isTv) {
+                          if (nasState.selectedHost == null && nasState.selectedVolume == null) {
+                            viewModel.setSourceTab(SourceType.SMB)
+                          }
+                          focusFirstFileTrigger++
+                        }
+                      },
                       iconRes = R.drawable.ic_folder_open,
                       label = stringResource(R.string.nav_nas),
                       onMoveRight = onDpadRightFromTopRail,
@@ -347,6 +390,9 @@ fun NtmifyApp(
                   filterFocusRequester = filterFocusRequester,
                   playPauseFocusRequester = playPauseFocusRequester,
                   focusNowPlayingTrigger = focusNowPlayingTrigger,
+                  focusPlayPauseTrigger = focusPlayPauseTrigger,
+                  focusFirstPlaylistTrigger = focusFirstPlaylistTrigger,
+                  focusFirstFileTrigger = focusFirstFileTrigger,
                   onRequestFocusNowPlaying = { focusNowPlayingTrigger++ },
                   modifier = Modifier.weight(1f).fillMaxHeight(),
                 )
@@ -457,6 +503,9 @@ fun NtmifyApp(
               filterFocusRequester = filterFocusRequester,
               playPauseFocusRequester = playPauseFocusRequester,
               focusNowPlayingTrigger = focusNowPlayingTrigger,
+              focusPlayPauseTrigger = focusPlayPauseTrigger,
+              focusFirstPlaylistTrigger = focusFirstPlaylistTrigger,
+              focusFirstFileTrigger = focusFirstFileTrigger,
               onRequestFocusNowPlaying = { focusNowPlayingTrigger++ },
               modifier = Modifier.fillMaxSize(),
             )
@@ -508,7 +557,7 @@ fun NtmifyApp(
           }
         }
         }
-        if (showExitConfirm && isTv) {
+        if (showExitConfirm) {
           Surface(
             shape = RoundedCornerShape(16.dp),
             tonalElevation = 8.dp,
@@ -617,6 +666,9 @@ private fun DestinationContent(
   filterFocusRequester: FocusRequester? = null,
   playPauseFocusRequester: FocusRequester? = null,
   focusNowPlayingTrigger: Int = 0,
+  focusPlayPauseTrigger: Int = 0,
+  focusFirstPlaylistTrigger: Int = 0,
+  focusFirstFileTrigger: Int = 0,
   onRequestFocusNowPlaying: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
@@ -644,6 +696,7 @@ private fun DestinationContent(
         filterFocusRequester = filterFocusRequester,
         playPauseFocusRequester = playPauseFocusRequester,
         focusNowPlayingTrigger = focusNowPlayingTrigger,
+        focusPlayPauseTrigger = focusPlayPauseTrigger,
         onRequestFocusNowPlaying = onRequestFocusNowPlaying,
         modifier = modifier,
       )
@@ -658,6 +711,7 @@ private fun DestinationContent(
         onRenamePlaylist = viewModel::renamePlaylist,
         onDeletePlaylist = viewModel::deletePlaylist,
         onBrowseNasClick = { viewModel.setDestination(AppDestination.NAS) },
+        focusFirstPlaylistTrigger = focusFirstPlaylistTrigger,
         modifier = modifier,
       )
 
@@ -686,6 +740,7 @@ private fun DestinationContent(
         onApplyNewPlaylist = viewModel::applySelectedFoldersToNewPlaylist,
         onSyncExistingPlaylist = viewModel::syncSelectedFoldersToExistingPlaylist,
         onCancelScan = viewModel::cancelScan,
+        focusFirstFileTrigger = focusFirstFileTrigger,
         modifier = modifier,
       )
   }

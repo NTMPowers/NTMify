@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -52,6 +53,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,6 +61,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -74,7 +83,9 @@ import com.example.smb.FolderScanTarget
 import com.example.smb.SmbDirectoryItem
 import com.example.source.StorageVolumeInfo
 import com.example.ui.NasBrowserState
+import com.example.ui.components.rememberIsTelevision
 import com.example.ui.components.tvFocusRing
+import kotlinx.coroutines.delay
 
 @Composable
 fun NasBrowserPane(
@@ -101,9 +112,28 @@ fun NasBrowserPane(
   onApplyNewPlaylist: (String) -> Unit,
   onSyncExistingPlaylist: (Long) -> Unit,
   onCancelScan: () -> Unit,
+  focusFirstFileTrigger: Int = 0,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
+  val isTv = rememberIsTelevision()
+  val backButtonFocusRequester = remember { FocusRequester() }
+  val rescanLanFocusRequester = remember { FocusRequester() }
+  val pickFolderFocusRequester = remember { FocusRequester() }
+  val tabSharesFocusRequester = remember { FocusRequester() }
+  val tabLocalFocusRequester = remember { FocusRequester() }
+  val tabUsbFocusRequester = remember { FocusRequester() }
+  val allowPermissionFocusRequester = remember { FocusRequester() }
+  val firstHostFocusRequester = remember { FocusRequester() }
+  val firstVolumeFocusRequester = remember { FocusRequester() }
+  val firstShareFocusRequester = remember { FocusRequester() }
+  val targetBarFocusRequester = remember { FocusRequester() }
+  val primaryActionFocusRequester = remember { FocusRequester() }
+  val rootBreadcrumbFocusRequester = remember { FocusRequester() }
+  val includeFolderFocusRequester = remember { FocusRequester() }
+  val firstEntryFocusRequester = remember { FocusRequester() }
+  var lastFocusedHostKey by remember { mutableStateOf<String?>(null) }
+  var lastHandledFileTrigger by remember { mutableStateOf(0) }
   var showManualConnectDialog by remember { mutableStateOf(false) }
   var showCreatePlaylistDialog by remember { mutableStateOf(false) }
 
@@ -137,6 +167,82 @@ fun NasBrowserPane(
     }
 
   val isInsideSource = nasState.selectedHost != null || nasState.selectedVolume != null
+  val activeTabFocusRequester =
+    when (nasState.activeSourceTab) {
+      SourceType.SMB -> tabSharesFocusRequester
+      SourceType.LOCAL -> tabLocalFocusRequester
+      SourceType.USB -> tabUsbFocusRequester
+    }
+  val hasHosts = nasState.discoveredHosts.isNotEmpty() || nasState.savedHosts.isNotEmpty()
+  val activeRootVolumes =
+    remember(nasState.storageVolumes, nasState.activeSourceTab) {
+      nasState.storageVolumes.filter { it.sourceType == nasState.activeSourceTab }
+    }
+  val showActionBar =
+    nasState.selectedShare != null ||
+      nasState.selectedVolume != null ||
+      nasState.selectedFolders.isNotEmpty() ||
+      playlists.any { it.id == nasState.targetPlaylistId }
+
+  // Focus first item ONCE per explicit Files rail press / Right-from-rail action,
+  // so subsequent folder/share loads never steal focus away from directory browsing.
+  LaunchedEffect(
+    focusFirstFileTrigger,
+    nasState.isLoadingEntries,
+  ) {
+    if (focusFirstFileTrigger > lastHandledFileTrigger && !nasState.isLoadingEntries) {
+      lastHandledFileTrigger = focusFirstFileTrigger
+      delay(60L)
+      when {
+        nasState.selectedVolume != null || nasState.selectedShare != null -> {
+          if (nasState.entries.isNotEmpty()) {
+            runCatching { firstEntryFocusRequester.requestFocus() }
+          } else {
+            runCatching { includeFolderFocusRequester.requestFocus() }
+          }
+        }
+        nasState.selectedHost != null -> {
+          if (nasState.shares.isNotEmpty()) {
+            runCatching { firstShareFocusRequester.requestFocus() }
+          } else {
+            runCatching { backButtonFocusRequester.requestFocus() }
+          }
+        }
+        nasState.activeSourceTab == SourceType.SMB -> {
+          if (hasHosts) {
+            runCatching { firstHostFocusRequester.requestFocus() }
+          } else {
+            runCatching { tabSharesFocusRequester.requestFocus() }
+          }
+        }
+        activeRootVolumes.isNotEmpty() -> {
+          runCatching { firstVolumeFocusRequester.requestFocus() }
+        }
+        else -> {
+          runCatching { activeTabFocusRequester.requestFocus() }
+        }
+      }
+    }
+  }
+
+  // Focus first share when entering a file server on TV
+  LaunchedEffect(nasState.selectedHost?.hostAddress, nasState.selectedShare, nasState.isLoadingEntries, nasState.shares.firstOrNull()) {
+    val hostAddr = nasState.selectedHost?.hostAddress
+    if (isTv && hostAddr != null && nasState.selectedShare == null && !nasState.isLoadingEntries) {
+      if (lastFocusedHostKey != hostAddr) {
+        lastFocusedHostKey = hostAddr
+        delay(50L)
+        if (nasState.shares.isNotEmpty()) {
+          runCatching { firstShareFocusRequester.requestFocus() }
+        } else {
+          runCatching { backButtonFocusRequester.requestFocus() }
+        }
+      }
+    } else if (hostAddr == null) {
+      lastFocusedHostKey = null
+    }
+  }
+
   BackHandler(enabled = isInsideSource) {
     onNavigateUp()
   }
@@ -156,7 +262,22 @@ fun NasBrowserPane(
         if (isInsideSource) {
           IconButton(
             onClick = { onNavigateUp() },
-            modifier = Modifier.tvFocusRing(RoundedCornerShape(24.dp)).testTag("nas_back_button"),
+            modifier =
+              Modifier.focusRequester(backButtonFocusRequester)
+                .onPreviewKeyEvent { ev ->
+                  if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionDown) {
+                    when {
+                      showActionBar -> runCatching { targetBarFocusRequester.requestFocus() }.isSuccess
+                      nasState.selectedVolume != null || nasState.selectedShare != null ->
+                        runCatching { rootBreadcrumbFocusRequester.requestFocus() }.isSuccess
+                      nasState.shares.isNotEmpty() ->
+                        runCatching { firstShareFocusRequester.requestFocus() }.isSuccess
+                      else -> false
+                    }
+                  } else false
+                }
+                .tvFocusRing(RoundedCornerShape(24.dp))
+                .testTag("nas_back_button"),
           ) {
             Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
           }
@@ -193,10 +314,18 @@ fun NasBrowserPane(
 
       Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (!isInsideSource && nasState.activeSourceTab == SourceType.SMB) {
+          val downToActiveTab =
+            Modifier.onPreviewKeyEvent { ev ->
+              if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionDown) {
+                runCatching { activeTabFocusRequester.requestFocus() }.isSuccess
+              } else false
+            }
           OutlinedButton(
             onClick = onRescanLan,
             modifier =
               Modifier.heightIn(min = 48.dp)
+                .focusRequester(rescanLanFocusRequester)
+                .then(downToActiveTab)
                 .tvFocusRing(RoundedCornerShape(24.dp))
                 .testTag("rescan_lan_button"),
           ) {
@@ -208,6 +337,7 @@ fun NasBrowserPane(
             onClick = { showManualConnectDialog = true },
             modifier =
               Modifier.heightIn(min = 48.dp)
+                .then(downToActiveTab)
                 .tvFocusRing(RoundedCornerShape(24.dp))
                 .testTag("manual_host_button"),
           ) {
@@ -216,10 +346,18 @@ fun NasBrowserPane(
             Text(stringResource(R.string.action_manual_host))
           }
         } else if (!isInsideSource) {
+          val downToActiveTab =
+            Modifier.onPreviewKeyEvent { ev ->
+              if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionDown) {
+                runCatching { activeTabFocusRequester.requestFocus() }.isSuccess
+              } else false
+            }
           OutlinedButton(
             onClick = { openTreeLauncher.launch(null) },
             modifier =
               Modifier.heightIn(min = 48.dp)
+                .focusRequester(pickFolderFocusRequester)
+                .then(downToActiveTab)
                 .tvFocusRing(RoundedCornerShape(24.dp))
                 .testTag("pick_folder_saf_button"),
           ) {
@@ -231,6 +369,7 @@ fun NasBrowserPane(
             onClick = { openFilesLauncher.launch(arrayOf("audio/*")) },
             modifier =
               Modifier.heightIn(min = 48.dp)
+                .then(downToActiveTab)
                 .tvFocusRing(RoundedCornerShape(24.dp))
                 .testTag("pick_files_saf_button"),
           ) {
@@ -244,6 +383,31 @@ fun NasBrowserPane(
 
     // Source tabs at root: File shares / This device / USB drives
     if (!isInsideSource) {
+      val tabNavModifier =
+        Modifier.onPreviewKeyEvent { ev ->
+          if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+          when (ev.key) {
+            Key.DirectionUp -> {
+              val headerReq =
+                if (nasState.activeSourceTab == SourceType.SMB) rescanLanFocusRequester
+                else pickFolderFocusRequester
+              runCatching { headerReq.requestFocus() }.isSuccess
+            }
+            Key.DirectionDown -> {
+              when {
+                showActionBar -> runCatching { targetBarFocusRequester.requestFocus() }.isSuccess
+                nasState.activeSourceTab == SourceType.SMB && hasHosts ->
+                  runCatching { firstHostFocusRequester.requestFocus() }.isSuccess
+                nasState.activeSourceTab != SourceType.SMB && !hasAudioPermission ->
+                  runCatching { allowPermissionFocusRequester.requestFocus() }.isSuccess
+                nasState.activeSourceTab != SourceType.SMB && activeRootVolumes.isNotEmpty() ->
+                  runCatching { firstVolumeFocusRequester.requestFocus() }.isSuccess
+                else -> false
+              }
+            }
+            else -> false
+          }
+        }
       Row(
         modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp).horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -252,19 +416,34 @@ fun NasBrowserPane(
           selected = nasState.activeSourceTab == SourceType.SMB,
           onClick = { onSelectSourceTab(SourceType.SMB) },
           label = { Text(stringResource(R.string.files_shares_section)) },
-          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(8.dp)).testTag("tab_file_shares"),
+          modifier =
+            Modifier.heightIn(min = 48.dp)
+              .focusRequester(tabSharesFocusRequester)
+              .then(tabNavModifier)
+              .tvFocusRing(RoundedCornerShape(8.dp))
+              .testTag("tab_file_shares"),
         )
         FilterChip(
           selected = nasState.activeSourceTab == SourceType.LOCAL,
           onClick = { onSelectSourceTab(SourceType.LOCAL) },
           label = { Text(stringResource(R.string.files_local_section)) },
-          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(8.dp)).testTag("tab_local_storage"),
+          modifier =
+            Modifier.heightIn(min = 48.dp)
+              .focusRequester(tabLocalFocusRequester)
+              .then(tabNavModifier)
+              .tvFocusRing(RoundedCornerShape(8.dp))
+              .testTag("tab_local_storage"),
         )
         FilterChip(
           selected = nasState.activeSourceTab == SourceType.USB,
           onClick = { onSelectSourceTab(SourceType.USB) },
           label = { Text(stringResource(R.string.files_usb_section)) },
-          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(8.dp)).testTag("tab_usb_drives"),
+          modifier =
+            Modifier.heightIn(min = 48.dp)
+              .focusRequester(tabUsbFocusRequester)
+              .then(tabNavModifier)
+              .tvFocusRing(RoundedCornerShape(8.dp))
+              .testTag("tab_usb_drives"),
         )
       }
     }
@@ -290,6 +469,33 @@ fun NasBrowserPane(
         onSyncClick = {
           val id = targetPlaylist?.id ?: return@TargetPlaylistActionBar
           onSyncExistingPlaylist(id)
+        },
+        targetButtonFocusRequester = targetBarFocusRequester,
+        primaryActionFocusRequester = primaryActionFocusRequester,
+        onMoveUpFromBar =
+          if (isInsideSource) ({ runCatching { backButtonFocusRequester.requestFocus() }.isSuccess })
+          else ({ runCatching { activeTabFocusRequester.requestFocus() }.isSuccess }),
+        onMoveDownFromTarget = {
+          when {
+            nasState.selectedVolume != null || nasState.selectedShare != null ->
+              runCatching { rootBreadcrumbFocusRequester.requestFocus() }.isSuccess
+            nasState.shares.isNotEmpty() ->
+              runCatching { firstShareFocusRequester.requestFocus() }.isSuccess
+            nasState.activeSourceTab == SourceType.SMB && hasHosts ->
+              runCatching { firstHostFocusRequester.requestFocus() }.isSuccess
+            activeRootVolumes.isNotEmpty() ->
+              runCatching { firstVolumeFocusRequester.requestFocus() }.isSuccess
+            else -> false
+          }
+        },
+        onMoveDownFromPrimary = {
+          when {
+            nasState.selectedVolume != null || nasState.selectedShare != null ->
+              runCatching { includeFolderFocusRequester.requestFocus() }.isSuccess
+            nasState.shares.isNotEmpty() ->
+              runCatching { firstShareFocusRequester.requestFocus() }.isSuccess
+            else -> false
+          }
         },
       )
     }
@@ -364,12 +570,29 @@ fun NasBrowserPane(
           onToggleCurrentFolderSelection = onToggleCurrentFolderSelection,
           onOpenFolder = onOpenFolder,
           onToggleEntrySelection = onToggleEntrySelection,
+          rootBreadcrumbFocusRequester = rootBreadcrumbFocusRequester,
+          includeFolderFocusRequester = includeFolderFocusRequester,
+          firstEntryFocusRequester = firstEntryFocusRequester,
+          onMoveUpFromBreadcrumbs = {
+            if (showActionBar) runCatching { targetBarFocusRequester.requestFocus() }.isSuccess
+            else runCatching { backButtonFocusRequester.requestFocus() }.isSuccess
+          },
+          onMoveUpFromIncludeFolder = {
+            if (showActionBar) runCatching { primaryActionFocusRequester.requestFocus() }.isSuccess
+            else runCatching { backButtonFocusRequester.requestFocus() }.isSuccess
+          },
+          isTv = isTv,
         )
       }
 
       nasState.selectedHost == null && nasState.activeSourceTab == SourceType.SMB -> {
         HostDiscoveryList(
           nasState = nasState,
+          firstHostFocusRequester = firstHostFocusRequester,
+          onMoveUpFromFirstHost = {
+            if (showActionBar) runCatching { targetBarFocusRequester.requestFocus() }.isSuccess
+            else runCatching { tabSharesFocusRequester.requestFocus() }.isSuccess
+          },
           onSelectHost = { host, name, port, guest, user, pass, fallback ->
             onConnectHost(host, name, port, guest, user, pass, fallback)
           },
@@ -397,7 +620,22 @@ fun NasBrowserPane(
                 )
                 OutlinedButton(
                   onClick = { permissionLauncher.launch(audioPermission) },
-                  modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
+                  modifier =
+                    Modifier.heightIn(min = 48.dp)
+                      .focusRequester(allowPermissionFocusRequester)
+                      .onPreviewKeyEvent { ev ->
+                        if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when (ev.key) {
+                          Key.DirectionUp ->
+                            if (showActionBar) runCatching { targetBarFocusRequester.requestFocus() }.isSuccess
+                            else runCatching { activeTabFocusRequester.requestFocus() }.isSuccess
+                          Key.DirectionDown ->
+                            if (volumes.isNotEmpty()) runCatching { firstVolumeFocusRequester.requestFocus() }.isSuccess
+                            else false
+                          else -> false
+                        }
+                      }
+                      .tvFocusRing(RoundedCornerShape(24.dp)),
                 ) {
                   Text("Allow")
                 }
@@ -429,7 +667,15 @@ fun NasBrowserPane(
                 )
                 OutlinedButton(
                   onClick = onRefreshVolumes,
-                  modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
+                  modifier =
+                    Modifier.heightIn(min = 48.dp)
+                      .onPreviewKeyEvent { ev ->
+                        if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
+                          if (!hasAudioPermission) runCatching { allowPermissionFocusRequester.requestFocus() }.isSuccess
+                          else runCatching { activeTabFocusRequester.requestFocus() }.isSuccess
+                        } else false
+                      }
+                      .tvFocusRing(RoundedCornerShape(24.dp)),
                 ) {
                   Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                   Spacer(Modifier.width(6.dp))
@@ -443,7 +689,7 @@ fun NasBrowserPane(
               verticalArrangement = Arrangement.spacedBy(8.dp),
               modifier = Modifier.fillMaxSize(),
             ) {
-              items(volumes, key = { "${it.sourceType.name}_${it.sourceId}" }) { vol ->
+              itemsIndexed(volumes, key = { _, it -> "${it.sourceType.name}_${it.sourceId}" }) { index, vol ->
                 val subtitle =
                   buildString {
                     append(if (vol.isMounted) "Connected" else "Disconnected")
@@ -455,7 +701,27 @@ fun NasBrowserPane(
                   enabled = vol.isMounted,
                   shape = RoundedCornerShape(12.dp),
                   color = MaterialTheme.colorScheme.surfaceContainerLow,
-                  modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp).tvFocusRing(RoundedCornerShape(12.dp)),
+                  modifier =
+                    Modifier.fillMaxWidth()
+                      .heightIn(min = 60.dp)
+                      .then(
+                        if (index == 0) {
+                          Modifier.focusRequester(firstVolumeFocusRequester)
+                            .onPreviewKeyEvent { ev ->
+                              if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
+                                when {
+                                  !hasAudioPermission ->
+                                    runCatching { allowPermissionFocusRequester.requestFocus() }.isSuccess
+                                  showActionBar ->
+                                    runCatching { targetBarFocusRequester.requestFocus() }.isSuccess
+                                  else ->
+                                    runCatching { activeTabFocusRequester.requestFocus() }.isSuccess
+                                }
+                              } else false
+                            }
+                        } else Modifier
+                      )
+                      .tvFocusRing(RoundedCornerShape(12.dp)),
                 ) {
                   Row(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
@@ -490,12 +756,26 @@ fun NasBrowserPane(
           contentPadding = PaddingValues(vertical = 6.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          items(nasState.shares) { shareName ->
+          itemsIndexed(nasState.shares) { index, shareName ->
             Surface(
               onClick = { onOpenShare(shareName) },
               shape = RoundedCornerShape(12.dp),
               color = MaterialTheme.colorScheme.surfaceContainerLow,
-              modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).tvFocusRing(RoundedCornerShape(12.dp)),
+              modifier =
+                Modifier.fillMaxWidth()
+                  .heightIn(min = 56.dp)
+                  .then(
+                    if (index == 0) {
+                      Modifier.focusRequester(firstShareFocusRequester)
+                        .onPreviewKeyEvent { ev ->
+                          if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
+                            if (showActionBar) runCatching { targetBarFocusRequester.requestFocus() }.isSuccess
+                            else runCatching { backButtonFocusRequester.requestFocus() }.isSuccess
+                          } else false
+                        }
+                    } else Modifier
+                  )
+                  .tvFocusRing(RoundedCornerShape(12.dp)),
             ) {
               Row(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
@@ -524,6 +804,18 @@ fun NasBrowserPane(
           onToggleCurrentFolderSelection = onToggleCurrentFolderSelection,
           onOpenFolder = onOpenFolder,
           onToggleEntrySelection = onToggleEntrySelection,
+          rootBreadcrumbFocusRequester = rootBreadcrumbFocusRequester,
+          includeFolderFocusRequester = includeFolderFocusRequester,
+          firstEntryFocusRequester = firstEntryFocusRequester,
+          onMoveUpFromBreadcrumbs = {
+            if (showActionBar) runCatching { targetBarFocusRequester.requestFocus() }.isSuccess
+            else runCatching { backButtonFocusRequester.requestFocus() }.isSuccess
+          },
+          onMoveUpFromIncludeFolder = {
+            if (showActionBar) runCatching { primaryActionFocusRequester.requestFocus() }.isSuccess
+            else runCatching { backButtonFocusRequester.requestFocus() }.isSuccess
+          },
+          isTv = isTv,
         )
       }
     }
@@ -566,8 +858,47 @@ private fun UnifiedDirectoryBrowser(
   onToggleCurrentFolderSelection: () -> Unit,
   onOpenFolder: (String) -> Unit,
   onToggleEntrySelection: (SmbDirectoryItem) -> Unit,
+  rootBreadcrumbFocusRequester: FocusRequester,
+  includeFolderFocusRequester: FocusRequester,
+  firstEntryFocusRequester: FocusRequester,
+  onMoveUpFromBreadcrumbs: () -> Boolean,
+  onMoveUpFromIncludeFolder: () -> Boolean,
+  isTv: Boolean,
 ) {
   val currentChecked = currentFolderKey != null && currentFolderKey in selectedFolders
+  val navPathKey = "$rootLabel|${breadcrumbs.joinToString("/")}"
+  var lastFocusedNavKey by remember { mutableStateOf<String?>(null) }
+
+  // After navigating into a share, volume, folder, or breadcrumb on TV, move focus directly
+  // onto the first folder/entry (or "Include this folder" if empty) instead of falling back to Player.
+  LaunchedEffect(navPathKey, isLoading, entries.firstOrNull()?.relativePath) {
+    if (isTv && !isLoading && lastFocusedNavKey != navPathKey) {
+      delay(60L)
+      val focused =
+        if (entries.isNotEmpty()) {
+          runCatching { firstEntryFocusRequester.requestFocus() }.isSuccess
+        } else {
+          runCatching { includeFolderFocusRequester.requestFocus() }.isSuccess
+        }
+      if (!focused && entries.isNotEmpty()) {
+        delay(80L)
+        runCatching { firstEntryFocusRequester.requestFocus() }
+      }
+      lastFocusedNavKey = navPathKey
+    }
+  }
+
+  val breadcrumbKeyModifier =
+    Modifier.onPreviewKeyEvent { ev ->
+      if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+      when (ev.key) {
+        Key.DirectionUp -> onMoveUpFromBreadcrumbs()
+        Key.DirectionDown ->
+          if (entries.isNotEmpty()) runCatching { firstEntryFocusRequester.requestFocus() }.isSuccess
+          else false
+        else -> false
+      }
+    }
 
   // Breadcrumbs + include current folder checkbox
   Row(
@@ -580,16 +911,29 @@ private fun UnifiedDirectoryBrowser(
       verticalAlignment = Alignment.CenterVertically,
     ) {
       TextButton(
-        onClick = { onNavigateToBreadcrumb(-1) },
-        modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(8.dp)),
+        onClick = {
+          if (isTv) runCatching { rootBreadcrumbFocusRequester.requestFocus() }
+          onNavigateToBreadcrumb(-1)
+        },
+        modifier =
+          Modifier.heightIn(min = 48.dp)
+            .focusRequester(rootBreadcrumbFocusRequester)
+            .then(breadcrumbKeyModifier)
+            .tvFocusRing(RoundedCornerShape(8.dp)),
       ) {
         Text(rootLabel)
       }
       breadcrumbs.forEachIndexed { idx, segment ->
         Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, modifier = Modifier.size(18.dp))
         TextButton(
-          onClick = { onNavigateToBreadcrumb(idx) },
-          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(8.dp)),
+          onClick = {
+            if (isTv) runCatching { rootBreadcrumbFocusRequester.requestFocus() }
+            onNavigateToBreadcrumb(idx)
+          },
+          modifier =
+            Modifier.heightIn(min = 48.dp)
+              .then(breadcrumbKeyModifier)
+              .tvFocusRing(RoundedCornerShape(8.dp)),
         ) {
           Text(segment)
         }
@@ -600,6 +944,17 @@ private fun UnifiedDirectoryBrowser(
       verticalAlignment = Alignment.CenterVertically,
       modifier =
         Modifier.clip(RoundedCornerShape(10.dp))
+          .focusRequester(includeFolderFocusRequester)
+          .onPreviewKeyEvent { ev ->
+            if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            when (ev.key) {
+              Key.DirectionUp -> onMoveUpFromIncludeFolder()
+              Key.DirectionDown ->
+                if (entries.isNotEmpty()) runCatching { firstEntryFocusRequester.requestFocus() }.isSuccess
+                else false
+              else -> false
+            }
+          }
           .tvFocusRing(RoundedCornerShape(10.dp))
           .clickable { onToggleCurrentFolderSelection() }
           .heightIn(min = 48.dp)
@@ -628,18 +983,33 @@ private fun UnifiedDirectoryBrowser(
     verticalArrangement = Arrangement.spacedBy(4.dp),
     modifier = Modifier.fillMaxSize(),
   ) {
-    items(entries, key = { it.relativePath }) { entry ->
+    itemsIndexed(entries, key = { _, it -> it.relativePath }) { index, entry ->
       val entryKey = buildEntryKey(entry)
       val isChecked = entryKey.isNotEmpty() && entryKey in selectedFolders
+      val moveUpFromFirst =
+        if (index == 0) {
+          Modifier.onPreviewKeyEvent { ev ->
+            if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
+              runCatching { rootBreadcrumbFocusRequester.requestFocus() }.isSuccess
+            } else false
+          }
+        } else Modifier
 
       Row(
         modifier =
           Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
+            .then(if (index == 0) Modifier.focusRequester(firstEntryFocusRequester) else Modifier)
+            .then(moveUpFromFirst)
             .tvFocusRing(RoundedCornerShape(10.dp))
             .clickable {
-              if (entry.isDirectory) onOpenFolder(entry.name)
-              else onToggleEntrySelection(entry)
+              if (entry.isDirectory) {
+                // Park focus inside the pane during folder load so Compose never jumps back to Player
+                if (isTv) runCatching { rootBreadcrumbFocusRequester.requestFocus() }
+                onOpenFolder(entry.name)
+              } else {
+                onToggleEntrySelection(entry)
+              }
             }
             .heightIn(min = 52.dp)
             .padding(start = 6.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
@@ -650,7 +1020,8 @@ private fun UnifiedDirectoryBrowser(
           checked = isChecked,
           onCheckedChange = { onToggleEntrySelection(entry) },
           modifier =
-            Modifier.tvFocusRing(RoundedCornerShape(8.dp))
+            Modifier.then(moveUpFromFirst)
+              .tvFocusRing(RoundedCornerShape(8.dp))
               .testTag(if (entry.isDirectory) "folder_checkbox_${entry.name}" else "file_checkbox_${entry.name}"),
         )
         Icon(
@@ -691,6 +1062,11 @@ private fun TargetPlaylistActionBar(
   onRemoveSelectedFolder: (String) -> Unit,
   onCreateClick: () -> Unit,
   onSyncClick: () -> Unit,
+  targetButtonFocusRequester: FocusRequester,
+  primaryActionFocusRequester: FocusRequester,
+  onMoveUpFromBar: () -> Boolean,
+  onMoveDownFromTarget: () -> Boolean,
+  onMoveDownFromPrimary: () -> Boolean,
 ) {
   var targetMenuExpanded by remember { mutableStateOf(false) }
 
@@ -713,6 +1089,15 @@ private fun TargetPlaylistActionBar(
             enabled = !isScanning,
             modifier =
               Modifier.heightIn(min = 48.dp)
+                .focusRequester(targetButtonFocusRequester)
+                .onPreviewKeyEvent { ev ->
+                  if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                  when (ev.key) {
+                    Key.DirectionUp -> onMoveUpFromBar()
+                    Key.DirectionDown -> onMoveDownFromTarget()
+                    else -> false
+                  }
+                }
                 .tvFocusRing(RoundedCornerShape(24.dp))
                 .testTag("nas_target_playlist_button"),
           ) {
@@ -750,6 +1135,16 @@ private fun TargetPlaylistActionBar(
           }
         }
 
+        val primaryKeyMod =
+          Modifier.focusRequester(primaryActionFocusRequester)
+            .onPreviewKeyEvent { ev ->
+              if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+              when (ev.key) {
+                Key.DirectionUp -> onMoveUpFromBar()
+                Key.DirectionDown -> onMoveDownFromPrimary()
+                else -> false
+              }
+            }
         if (targetPlaylist == null) {
           val countLabel = if (selectedFolders.isNotEmpty()) " (${selectedFolders.size})" else ""
           Button(
@@ -757,6 +1152,7 @@ private fun TargetPlaylistActionBar(
             enabled = canCreateOrSync,
             modifier =
               Modifier.heightIn(min = 48.dp)
+                .then(primaryKeyMod)
                 .tvFocusRing(RoundedCornerShape(24.dp))
                 .testTag("scan_folder_button"),
           ) {
@@ -770,6 +1166,7 @@ private fun TargetPlaylistActionBar(
             enabled = canCreateOrSync,
             modifier =
               Modifier.heightIn(min = 48.dp)
+                .then(primaryKeyMod)
                 .tvFocusRing(RoundedCornerShape(24.dp))
                 .testTag("sync_playlist_folders_button"),
           ) {
@@ -804,7 +1201,15 @@ private fun TargetPlaylistActionBar(
                 IconButton(
                   onClick = { onRemoveSelectedFolder(folder.folderKey) },
                   modifier =
-                    Modifier.tvFocusRing(RoundedCornerShape(24.dp))
+                    Modifier.onPreviewKeyEvent { ev ->
+                        if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when (ev.key) {
+                          Key.DirectionUp -> runCatching { targetButtonFocusRequester.requestFocus() }.isSuccess
+                          Key.DirectionDown -> onMoveDownFromTarget()
+                          else -> false
+                        }
+                      }
+                      .tvFocusRing(RoundedCornerShape(24.dp))
                       .testTag("remove_folder_chip_${folder.folderKey}"),
                 ) {
                   Icon(
@@ -826,6 +1231,8 @@ private fun TargetPlaylistActionBar(
 @Composable
 private fun HostDiscoveryList(
   nasState: NasBrowserState,
+  firstHostFocusRequester: FocusRequester,
+  onMoveUpFromFirstHost: () -> Boolean,
   onSelectHost: (host: String, displayName: String, port: Int, useGuest: Boolean, user: String, pass: String, fallbackHost: String) -> Unit,
 ) {
   LazyColumn(
@@ -842,7 +1249,7 @@ private fun HostDiscoveryList(
           modifier = Modifier.padding(bottom = 4.dp),
         )
       }
-      items(nasState.discoveredHosts, key = { "mdns_${it.serviceName}_${it.hostAddress}" }) { host ->
+      itemsIndexed(nasState.discoveredHosts, key = { _, it -> "mdns_${it.serviceName}_${it.hostAddress}" }) { index, host ->
         val subtitle =
           buildString {
             append("${host.hostAddress}:${host.port}")
@@ -854,6 +1261,15 @@ private fun HostDiscoveryList(
           onClick = {
             onSelectHost(host.hostAddress, host.serviceName, host.port, true, "", "", host.fallbackHost)
           },
+          modifier =
+            if (index == 0) {
+              Modifier.focusRequester(firstHostFocusRequester)
+                .onPreviewKeyEvent { ev ->
+                  if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
+                    onMoveUpFromFirstHost()
+                  } else false
+                }
+            } else Modifier,
         )
       }
     } else {
@@ -889,13 +1305,14 @@ private fun HostDiscoveryList(
           modifier = Modifier.padding(top = 12.dp, bottom = 4.dp),
         )
       }
-      items(nasState.savedHosts, key = { "saved_${it.hostAddress}" }) { saved ->
+      itemsIndexed(nasState.savedHosts, key = { _, it -> "saved_${it.hostAddress}" }) { index, saved ->
         val subtitle =
           buildString {
             append("${saved.hostAddress}:${saved.port}")
             append(" • ")
             append(if (saved.useGuest) "Guest" else saved.username)
           }
+        val isFirstSelectableHost = nasState.discoveredHosts.isEmpty() && index == 0
         HostRowCard(
           title = saved.displayName,
           subtitle = subtitle,
@@ -910,6 +1327,15 @@ private fun HostDiscoveryList(
               saved.fallbackHost,
             )
           },
+          modifier =
+            if (isFirstSelectableHost) {
+              Modifier.focusRequester(firstHostFocusRequester)
+                .onPreviewKeyEvent { ev ->
+                  if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
+                    onMoveUpFromFirstHost()
+                  } else false
+                }
+            } else Modifier,
         )
       }
     }
@@ -921,13 +1347,15 @@ private fun HostRowCard(
   title: String,
   subtitle: String,
   onClick: () -> Unit,
+  modifier: Modifier = Modifier,
 ) {
   Surface(
     onClick = onClick,
     shape = RoundedCornerShape(12.dp),
     color = MaterialTheme.colorScheme.surfaceContainerLow,
     modifier =
-      Modifier.fillMaxWidth()
+      modifier
+        .fillMaxWidth()
         .heightIn(min = 60.dp)
         .tvFocusRing(RoundedCornerShape(12.dp)),
   ) {

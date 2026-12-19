@@ -518,15 +518,25 @@ class NtmifyPlaybackService : MediaSessionService() {
     mediaSession
 
   override fun onTaskRemoved(rootIntent: Intent?) {
-    val player = mediaSession?.player
-    if (
-      player == null ||
-        !player.playWhenReady ||
-        player.mediaItemCount == 0 ||
-        player.playbackState == Player.STATE_ENDED
-    ) {
-      stopSelf()
+    mainHandler.removeCallbacksAndMessages(null)
+    updateWifiLock(false)
+    mediaSession?.player?.run {
+      try {
+        playWhenReady = false
+        pause()
+        stop()
+      } catch (_: Throwable) {
+      }
     }
+    try {
+      stopForeground(STOP_FOREGROUND_REMOVE)
+    } catch (_: Throwable) {
+    }
+    stopSelf()
+    mainHandler.postDelayed(
+      { android.os.Process.killProcess(android.os.Process.myPid()) },
+      150L,
+    )
   }
 
   override fun onDestroy() {

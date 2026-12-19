@@ -142,6 +142,7 @@ fun PlayerAndQueuePane(
   filterFocusRequester: FocusRequester? = null,
   playPauseFocusRequester: FocusRequester? = null,
   focusNowPlayingTrigger: Int = 0,
+  focusPlayPauseTrigger: Int = 0,
   onRequestFocusNowPlaying: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
@@ -154,6 +155,13 @@ fun PlayerAndQueuePane(
 
   BackHandler(enabled = showLyrics) {
     showLyrics = false
+  }
+
+  LaunchedEffect(focusPlayPauseTrigger) {
+    if (focusPlayPauseTrigger > 0 && playPauseFocusRequester != null) {
+      kotlinx.coroutines.delay(50L)
+      runCatching { playPauseFocusRequester.requestFocus() }
+    }
   }
 
   BoxWithConstraints(modifier = modifier.fillMaxSize()) {
@@ -191,6 +199,7 @@ fun PlayerAndQueuePane(
           onBrowseNasClick = onBrowseNasClick,
           filterFocusRequester = filterFocusRequester,
           focusNowPlayingTrigger = focusNowPlayingTrigger,
+          onRequestFocusNowPlaying = onRequestFocusNowPlaying,
           modifier = Modifier.weight(0.33f).fillMaxHeight(),
         )
       }
@@ -220,6 +229,8 @@ fun PlayerAndQueuePane(
           onCommitSearchFilter = onCommitSearchFilter,
           onClearSearchFilter = onClearSearchFilter,
           onBrowseNasClick = onBrowseNasClick,
+          focusNowPlayingTrigger = focusNowPlayingTrigger,
+          onRequestFocusNowPlaying = onRequestFocusNowPlaying,
           modifier = Modifier.weight(1f).fillMaxWidth(),
         )
       }
@@ -1093,6 +1104,7 @@ private fun RandomizedQueueSection(
   onBrowseNasClick: () -> Unit,
   filterFocusRequester: FocusRequester? = null,
   focusNowPlayingTrigger: Int = 0,
+  onRequestFocusNowPlaying: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val listState = rememberLazyListState()
@@ -1102,6 +1114,15 @@ private fun RandomizedQueueSection(
   val displayTracks = uiState.filteredQueueTracks
   val firstTrackId = displayTracks.firstOrNull()?.id
   val lastTrackId = displayTracks.lastOrNull()?.id
+  val targetFocusIndex =
+    remember(currentTrackId, displayTracks) {
+      if (displayTracks.isEmpty()) {
+        -1
+      } else {
+        val found = if (currentTrackId != null) displayTracks.indexOfFirst { it.id == currentTrackId } else -1
+        if (found >= 0) found else 0
+      }
+    }
 
   LaunchedEffect(uiState.scrollToTopTrigger, firstTrackId) {
     if (uiState.scrollToTopTrigger > 0 && displayTracks.isNotEmpty()) {
@@ -1135,13 +1156,12 @@ private fun RandomizedQueueSection(
     }
   }
 
-  // Direct D-pad jump from bottom rail or transport buttons to the now-playing track.
-  // Because the triggering DirectionRight key is consumed BEFORE focus enters LazyColumn,
+  // Direct D-pad jump from bottom rail, transport buttons, or filter box to the now-playing track.
+  // Because the triggering key is consumed BEFORE focus enters LazyColumn,
   // focus lands directly on the playing row without flashing another track first.
   LaunchedEffect(focusNowPlayingTrigger) {
     if (focusNowPlayingTrigger <= 0) return@LaunchedEffect
-    val targetId = currentTrackId
-    val idx = if (targetId != null) displayTracks.indexOfFirst { it.id == targetId } else 0
+    val idx = targetFocusIndex
     if (idx >= 0 && displayTracks.isNotEmpty()) {
       val isVisible = listState.layoutInfo.visibleItemsInfo.any { it.index == idx }
       if (!isVisible) {
@@ -1167,7 +1187,6 @@ private fun RandomizedQueueSection(
           totalTrackCount = uiState.queueTracks.size,
           isPlaybackFiltered = uiState.appliedPlaybackFilter.isNotBlank(),
           hasPendingFilter = uiState.hasUnappliedFilter,
-          isRandom = uiState.activePlaylist?.isRandomMode ?: true,
           onClick = { playlistMenuExpanded = true },
         )
         DropdownMenu(
@@ -1218,6 +1237,8 @@ private fun RandomizedQueueSection(
         onCommitFilter = onCommitSearchFilter,
         onClearFilter = onClearSearchFilter,
         externalTriggerFocusRequester = filterFocusRequester,
+        onMoveDownToNowPlaying =
+          if (displayTracks.isNotEmpty()) onRequestFocusNowPlaying else null,
         modifier =
           Modifier.fillMaxWidth()
             .padding(horizontal = 12.dp)
@@ -1264,7 +1285,7 @@ private fun RandomizedQueueSection(
             track = track,
             isCurrent = isCurrent,
             isUnavailable = isUnavailable,
-            rowFocusRequester = if (isCurrent) currentRowFocusRequester else null,
+            rowFocusRequester = if (index == targetFocusIndex) currentRowFocusRequester else null,
             onPlay = { onPlayTrack(track) },
             onRemove = { onRemoveTrack(track) },
           )
@@ -1281,7 +1302,6 @@ private fun PlaylistSelectorChip(
   totalTrackCount: Int,
   isPlaybackFiltered: Boolean,
   hasPendingFilter: Boolean,
-  isRandom: Boolean,
   onClick: () -> Unit,
 ) {
   Surface(
@@ -1310,10 +1330,10 @@ private fun PlaylistSelectorChip(
           when {
             hasPendingFilter -> "$visibleTrackCount/$totalTrackCount"
             isPlaybackFiltered -> "$visibleTrackCount/$totalTrackCount filtered"
-            else -> "$totalTrackCount"
+            else -> "$totalTrackCount ${if (totalTrackCount == 1) "track" else "tracks"}"
           }
         Text(
-          text = "$countLabel • ${if (isRandom) "Random" else "In order"}",
+          text = countLabel,
           style = MaterialTheme.typography.labelSmall,
           color =
             if (isPlaybackFiltered || hasPendingFilter) MaterialTheme.colorScheme.primary
@@ -1343,6 +1363,7 @@ private fun QueueFilterField(
   onCommitFilter: () -> Unit,
   onClearFilter: () -> Unit,
   externalTriggerFocusRequester: FocusRequester? = null,
+  onMoveDownToNowPlaying: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val isTv = rememberIsTelevision()
@@ -1408,7 +1429,22 @@ private fun QueueFilterField(
         }
       },
       shape = shape,
-      modifier = modifier.testTag("queue_filter_input"),
+      modifier =
+        modifier
+          .onPreviewKeyEvent { keyEvent ->
+            if (
+              keyEvent.type == KeyEventType.KeyDown &&
+                keyEvent.key == Key.DirectionDown &&
+                onMoveDownToNowPlaying != null
+            ) {
+              focusManager.clearFocus(force = true)
+              onMoveDownToNowPlaying()
+              true
+            } else {
+              false
+            }
+          }
+          .testTag("queue_filter_input"),
     )
     return
   }
@@ -1529,23 +1565,28 @@ private fun QueueFilterField(
             .focusRequester(triggerFocusRequester)
             .onFocusChanged { isTriggerFocused = it.isFocused }
             .border(
-              width = if (isTriggerFocused) 3.dp else 1.dp,
+              width = if (isTriggerFocused) 1.5.dp else 1.dp,
               color =
                 if (isTriggerFocused) MaterialTheme.colorScheme.primary
                 else MaterialTheme.colorScheme.outlineVariant,
               shape = shape,
             )
             .onPreviewKeyEvent { keyEvent ->
-              if (
-                keyEvent.type == KeyEventType.KeyDown &&
-                  (keyEvent.key == Key.DirectionCenter ||
-                    keyEvent.key == Key.Enter ||
-                    keyEvent.key == Key.NumPadEnter)
-              ) {
-                isEditing = true
-                true
-              } else {
-                false
+              if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+              when (keyEvent.key) {
+                Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+                  isEditing = true
+                  true
+                }
+                Key.DirectionDown -> {
+                  if (onMoveDownToNowPlaying != null) {
+                    onMoveDownToNowPlaying()
+                    true
+                  } else {
+                    false
+                  }
+                }
+                else -> false
               }
             }
             .testTag("queue_filter_trigger"),
@@ -1577,7 +1618,21 @@ private fun QueueFilterField(
       if (query.isNotEmpty() || appliedFilter.isNotEmpty()) {
         IconButton(
           onClick = { onClearFilter() },
-          modifier = Modifier.tvFocusRing(CircleShape).testTag("clear_filter_button"),
+          modifier =
+            Modifier.onPreviewKeyEvent { keyEvent ->
+                if (
+                  keyEvent.type == KeyEventType.KeyDown &&
+                    keyEvent.key == Key.DirectionDown &&
+                    onMoveDownToNowPlaying != null
+                ) {
+                  onMoveDownToNowPlaying()
+                  true
+                } else {
+                  false
+                }
+              }
+              .tvFocusRing(CircleShape)
+              .testTag("clear_filter_button"),
         ) {
           Icon(Icons.Rounded.Close, contentDescription = "Clear filter")
         }

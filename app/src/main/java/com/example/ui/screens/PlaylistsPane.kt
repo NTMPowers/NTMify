@@ -14,7 +14,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Delete
@@ -25,21 +25,28 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -48,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.PlaylistSummary
 import com.example.ui.components.tvFocusRing
+import kotlinx.coroutines.delay
 
 @Composable
 fun PlaylistsPane(
@@ -59,11 +67,25 @@ fun PlaylistsPane(
   onRenamePlaylist: (Long, String) -> Unit,
   onDeletePlaylist: (Long) -> Unit,
   onBrowseNasClick: () -> Unit,
+  focusFirstPlaylistTrigger: Int = 0,
   modifier: Modifier = Modifier,
 ) {
   var showCreateDialog by remember { mutableStateOf(false) }
   var renamingPlaylist by remember { mutableStateOf<PlaylistSummary?>(null) }
   var deletingPlaylist by remember { mutableStateOf<PlaylistSummary?>(null) }
+  val firstPlaylistFocusRequester = remember { FocusRequester() }
+  val newPlaylistFocusRequester = remember { FocusRequester() }
+
+  LaunchedEffect(focusFirstPlaylistTrigger, playlists.isNotEmpty()) {
+    if (focusFirstPlaylistTrigger > 0) {
+      delay(50L)
+      if (playlists.isNotEmpty()) {
+        runCatching { firstPlaylistFocusRequester.requestFocus() }
+      } else {
+        runCatching { newPlaylistFocusRequester.requestFocus() }
+      }
+    }
+  }
 
   Column(modifier = modifier.fillMaxSize().padding(24.dp)) {
     Row(
@@ -82,26 +104,22 @@ fun PlaylistsPane(
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
-      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        OutlinedButton(
-          onClick = onBrowseNasClick,
-          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
-        ) {
-          Icon(painterResource(R.drawable.ic_folder_open), contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(Modifier.width(8.dp))
-          Text("Browse files")
-        }
-        Button(
-          onClick = { showCreateDialog = true },
-          modifier =
-            Modifier.heightIn(min = 48.dp)
-              .tvFocusRing(RoundedCornerShape(24.dp))
-              .testTag("new_playlist_button"),
-        ) {
-          Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(Modifier.width(8.dp))
-          Text("New playlist")
-        }
+      Button(
+        onClick = { showCreateDialog = true },
+        modifier =
+          Modifier.heightIn(min = 48.dp)
+            .focusRequester(newPlaylistFocusRequester)
+            .onPreviewKeyEvent { ev ->
+              if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionDown && playlists.isNotEmpty()) {
+                runCatching { firstPlaylistFocusRequester.requestFocus() }.isSuccess
+              } else false
+            }
+            .tvFocusRing(RoundedCornerShape(24.dp))
+            .testTag("new_playlist_button"),
+      ) {
+        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Text("New playlist")
       }
     }
 
@@ -137,8 +155,20 @@ fun PlaylistsPane(
           verticalArrangement = Arrangement.spacedBy(14.dp),
           horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-          items(playlists, key = { it.id }) { playlist ->
+          itemsIndexed(playlists, key = { _, item -> item.id }) { index, playlist ->
             val isActive = playlist.id == activePlaylistId
+            val cardModifier =
+              Modifier
+                .then(if (index == 0) Modifier.focusRequester(firstPlaylistFocusRequester) else Modifier)
+                .then(
+                  if (index < columns) {
+                    Modifier.onPreviewKeyEvent { ev ->
+                      if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
+                        runCatching { newPlaylistFocusRequester.requestFocus() }.isSuccess
+                      } else false
+                    }
+                  } else Modifier
+                )
             PlaylistCard(
               playlist = playlist,
               isActive = isActive,
@@ -146,6 +176,7 @@ fun PlaylistsPane(
               onManageFolders = { onManageFolders(playlist.id) },
               onRename = { renamingPlaylist = playlist },
               onDelete = { deletingPlaylist = playlist },
+              modifier = cardModifier,
             )
           }
         }
@@ -217,6 +248,7 @@ private fun PlaylistCard(
   onManageFolders: () -> Unit,
   onRename: () -> Unit,
   onDelete: () -> Unit,
+  modifier: Modifier = Modifier,
 ) {
   Card(
     onClick = onPlay,
@@ -227,7 +259,8 @@ private fun PlaylistCard(
           else MaterialTheme.colorScheme.surfaceContainerLow,
       ),
     modifier =
-      Modifier.fillMaxWidth()
+      modifier
+        .fillMaxWidth()
         .tvFocusRing(RoundedCornerShape(12.dp))
         .testTag("playlist_card_${playlist.id}"),
   ) {
@@ -302,13 +335,30 @@ private fun PlaylistCard(
           )
         }
 
-        FilledTonalButton(
-          onClick = onPlay,
-          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
-        ) {
-          Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(Modifier.width(6.dp))
-          Text(if (isActive) "Now playing" else "Play")
+        if (isActive) {
+          Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = Modifier.testTag("playlist_now_playing_${playlist.id}"),
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.PlayArrow,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.size(16.dp),
+              )
+              Text(
+                text = "Now playing",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+              )
+            }
+          }
         }
       }
     }
