@@ -1,5 +1,8 @@
 package com.example.ui
 
+import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -10,6 +13,7 @@ import com.example.data.PlaylistRepository
 import com.example.data.PlaylistSummary
 import com.example.data.RepeatModePref
 import com.example.data.SavedHostEntity
+import com.example.data.SourceType
 import com.example.data.ThemeMode
 import com.example.data.TrackEntity
 import com.example.data.UserPreferences
@@ -18,6 +22,7 @@ import com.example.lyrics.LyricsParser
 import com.example.lyrics.ParsedLyrics
 import com.example.playback.PlaybackController
 import com.example.playback.PlaybackProgress
+import com.example.playback.PlaybackQueueCoordinator
 import com.example.playback.PlaybackState
 import com.example.smb.DiscoveredNasHost
 import com.example.smb.FolderScanTarget
@@ -26,6 +31,9 @@ import com.example.smb.SmbCredentials
 import com.example.smb.SmbDirectoryItem
 import com.example.smb.SmbRepository
 import com.example.smb.ZeroConfigDiscovery
+import com.example.source.LocalAndUsbRepository
+import com.example.source.SourceAvailabilityMonitor
+import com.example.source.StorageVolumeInfo
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
@@ -41,7 +49,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -64,9 +71,13 @@ data class HostTarget(
   val port: Int = 445,
   val useGuest: Boolean = true,
   val username: String = "",
+  val fallbackHost: String = "",
 )
 
 data class NasBrowserState(
+  val activeSourceTab: SourceType = SourceType.SMB,
+  val storageVolumes: List<StorageVolumeInfo> = emptyList(),
+  val selectedVolume: StorageVolumeInfo? = null,
   val discoveredHosts: List<DiscoveredNasHost> = emptyList(),
   val savedHosts: List<SavedHostEntity> = emptyList(),
   val isDiscovering: Boolean = false,
@@ -98,6 +109,8 @@ data class NtmifyUiState(
   val scrollToTopTrigger: Int = 0,
   val isFullscreen: Boolean = true,
   val isReady: Boolean = false,
+  val unavailableTrackIds: Set<Long> = emptySet(),
+  val allSourcesUnavailable: Boolean = false,
 ) {
   val hasUnappliedFilter: Boolean
     get() = queueSearchQuery.trim() != appliedPlaybackFilter
@@ -113,9 +126,13 @@ sealed interface UiEvent {
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class NtmifyViewModel(
+  private val appContext: Context,
   private val playlistRepository: PlaylistRepository,
   private val preferencesRepository: UserPreferencesRepository,
   private val smbRepository: SmbRepository,
+  private val localAndUsbRepository: LocalAndUsbRepository,
+  private val sourceAvailabilityMonitor: SourceAvailabilityMonitor,
+  private val queueCoordinator: PlaybackQueueCoordinator,
   private val zeroConfigDiscovery: ZeroConfigDiscovery,
   private val playbackController: PlaybackController,
 ) : ViewModel() {
@@ -143,6 +160,7 @@ class NtmifyViewModel(
   private var lyricsJob: Job? = null
   private var lastUndoTrack: TrackEntity? = null
   private var hasInitializedQueue = false
+  private var hasNotifiedAllUnavailable = false
   private val lyricsCheckedTrackIds = HashSet<Long>()
 
   private val activePlaylistIdFlow =
@@ -204,14 +222,43 @@ class NtmifyViewModel(
       )
     }
 
+  private data class AuxUiTuple(
+    val prefs: UserPreferences,
+    val scrollTrigger: Int,
+    val isFullscreen: Boolean,
+    val unavailableKeys: Set<String>,
+  )
+
+  private val auxTupleFlow =
+    combine(
+      preferencesRepository.preferences,
+      scrollTriggerFlow,
+      fullscreenFlow,
+      sourceAvailabilityMonitor.unavailableKeys,
+    ) { prefs, scrollTrigger, isFullscreen, unavailableKeys ->
+      AuxUiTuple(prefs, scrollTrigger, isFullscreen, unavailableKeys)
+    }
+
   val uiState: StateFlow<NtmifyUiState> =
     combine(
       destinationFlow,
       queueSnapshotFlow,
       playbackController.state,
-      combine(preferencesRepository.preferences, scrollTriggerFlow, fullscreenFlow, ::Triple),
+      auxTupleFlow,
       appliedFilterFlow,
-    ) { dest, queue, playback, (prefs, scrollTrigger, isFullscreen), appliedFilter ->
+    ) { dest, queue, playback, aux, appliedFilter ->
+      val unavailableIds =
+        if (aux.unavailableKeys.isEmpty()) {
+          emptySet()
+        } else {
+          queue.tracks
+            .filter { it.availabilityKey in aux.unavailableKeys }
+            .mapTo(HashSet()) { it.id }
+        }
+      val allUnavailable =
+        queue.filteredTracks.isNotEmpty() &&
+          queue.filteredTracks.all { it.id in unavailableIds }
+
       val resolvedCurrentTrack =
         playback.currentTrackId?.let { id ->
           queue.filteredTracks.firstOrNull { it.id == id }
@@ -225,13 +272,15 @@ class NtmifyViewModel(
         queueTracks = queue.tracks,
         filteredQueueTracks = queue.filteredTracks,
         currentTrack = resolvedCurrentTrack,
-        playback = playback,
-        preferences = prefs,
+        playback = playback.copy(waitingForSources = playback.waitingForSources || allUnavailable),
+        preferences = aux.prefs,
         queueSearchQuery = queue.searchQuery,
         appliedPlaybackFilter = appliedFilter,
-        scrollToTopTrigger = scrollTrigger,
-        isFullscreen = isFullscreen,
+        scrollToTopTrigger = aux.scrollTrigger,
+        isFullscreen = aux.isFullscreen,
         isReady = true,
+        unavailableTrackIds = unavailableIds,
+        allSourcesUnavailable = allUnavailable,
       )
     }
       .flowOn(Dispatchers.Default)
@@ -243,31 +292,102 @@ class NtmifyViewModel(
 
   init {
     playbackController.connect()
-    // Run bounded discovery briefly on startup so saved/LAN hosts are warm without running 24/7 mDNS
     startZeroConfigDiscovery(autoStopAfterMs = 12_000L)
+    refreshStorageVolumes()
 
     viewModelScope.launch {
       playlistRepository.savedHosts.collect { saved ->
+        saved.forEach { host ->
+          if (host.fallbackHost.isNotBlank()) {
+            smbRepository.registerHostFallback(host.hostAddress, host.fallbackHost)
+          }
+        }
         _nasState.update { it.copy(savedHosts = saved) }
       }
     }
 
-    // Restore last playlist queue into MediaController and start playback automatically on launch
+    // Refresh local/USB volume list automatically when drives are mounted or detached
     viewModelScope.launch {
-      combine(activeTracksFlow, preferencesRepository.preferences) { tracks, prefs ->
-        tracks to prefs
-      }.collect { (tracks, prefs) ->
-        if (!hasInitializedQueue && tracks.isNotEmpty()) {
+      sourceAvailabilityMonitor.storageChangedEvents.collect {
+        refreshStorageVolumes()
+      }
+    }
+
+    // Track active playlist sources in monitor & keep coordinator in sync
+    viewModelScope.launch {
+      activeTracksFlow.collect { tracks ->
+        if (tracks.isNotEmpty()) {
+          sourceAvailabilityMonitor.registerTracks(tracks)
+        }
+      }
+    }
+
+    // React to source availability changes: notify ONCE when all unavailable, auto-resume on return
+    viewModelScope.launch {
+      combine(sourceAvailabilityMonitor.unavailableKeys, activeTracksFlow) { keys, tracks ->
+        keys to tracks
+      }.collect { (keys, tracks) ->
+        queueCoordinator.setUnavailableSourceKeys(keys)
+        if (tracks.isEmpty()) return@collect
+        val anyAvailable = tracks.any { it.availabilityKey !in keys }
+        if (!anyAvailable) {
+          if (!hasNotifiedAllUnavailable) {
+            hasNotifiedAllUnavailable = true
+            playbackController.stopForAllUnavailable()
+            _events.tryEmit(
+              UiEvent.Message("All sources are unavailable. Playback will resume automatically when a source returns.")
+            )
+          }
+        } else {
+          val wasWaiting = hasNotifiedAllUnavailable
+          hasNotifiedAllUnavailable = false
+          if (wasWaiting) {
+            playbackController.resumeAfterRecovery()
+          }
+        }
+      }
+    }
+
+    viewModelScope.launch {
+      sourceAvailabilityMonitor.sourceRestoredEvents.collect {
+        queueCoordinator.setUnavailableSourceKeys(sourceAvailabilityMonitor.unavailableKeys.value)
+        if (hasNotifiedAllUnavailable && queueCoordinator.hasAnyAvailableTrack()) {
+          hasNotifiedAllUnavailable = false
+          playbackController.resumeAfterRecovery()
+        }
+      }
+    }
+
+    // Launch directly into last playlist, freshly randomize on cold launch only, and auto-start playback.
+    // Never re-randomize if the queue is already loaded (e.g. returning from another app).
+    viewModelScope.launch {
+      combine(activePlaylistIdFlow, activeTracksFlow, preferencesRepository.preferences) { id, tracks, prefs ->
+        Triple(id, tracks, prefs)
+      }.collect { (playlistId, tracks, prefs) ->
+        if (!hasInitializedQueue && playlistId != null && tracks.isNotEmpty()) {
           hasInitializedQueue = true
+          val app = appContext.applicationContext as? com.example.NtmifyApplication
+          val alreadyLoaded =
+            (app?.hasPerformedInitialRandomize == true) || queueCoordinator.getSize() > 0
           destinationFlow.value = AppDestination.PLAYER
           playbackController.setRepeatMode(prefs.repeatMode)
-          val startIdx =
-            prefs.lastTrackId?.let { lastId ->
-              tracks.indexOfFirst { it.id == lastId }.takeIf { it >= 0 }
-            } ?: 0
-          if (playbackController.state.value.currentTrackId == null) {
-            playbackController.loadQueue(tracks, startIndex = startIdx, playWhenReady = true)
+          if (alreadyLoaded) {
+            // Preserve the active playback order and currently playing track
+            sourceAvailabilityMonitor.registerTracks(tracks)
+            queueCoordinator.setUnavailableSourceKeys(sourceAvailabilityMonitor.unavailableKeys.value)
+            return@collect
           }
+          app?.hasPerformedInitialRandomize = true
+          val randomized =
+            withContext(Dispatchers.IO) {
+              playlistRepository.randomizeOnPlaylistStart(playlistId)
+            }
+          sourceAvailabilityMonitor.registerTracks(randomized)
+          queueCoordinator.setUnavailableSourceKeys(sourceAvailabilityMonitor.unavailableKeys.value)
+          if (playbackController.state.value.currentTrackId == null) {
+            playbackController.loadQueue(randomized, startIndex = 0, playWhenReady = true)
+          }
+          scrollTriggerFlow.update { it + 1 }
         }
       }
     }
@@ -317,7 +437,10 @@ class NtmifyViewModel(
         }
 
         _currentLyrics.value = ParsedLyrics(emptyList(), isSynced = false)
-        if (track.id !in lyricsCheckedTrackIds) {
+        if (track.parsedSourceType == SourceType.SMB &&
+          track.id !in lyricsCheckedTrackIds &&
+          sourceAvailabilityMonitor.isSourceAvailable(track.availabilityKey)
+        ) {
           lyricsCheckedTrackIds.add(track.id)
           val fetchedPath = smbRepository.fetchLyricsForTrack(track)
           if (!fetchedPath.isNullOrBlank()) {
@@ -337,11 +460,49 @@ class NtmifyViewModel(
   }
 
   fun setDestination(dest: AppDestination) {
+    val previous = destinationFlow.value
     destinationFlow.value = dest
     if (dest == AppDestination.NAS) {
+      refreshStorageVolumes()
       startZeroConfigDiscovery(autoStopAfterMs = 25_000L)
     } else {
       stopZeroConfigDiscovery()
+    }
+    if (dest == AppDestination.PLAYER && previous != AppDestination.PLAYER) {
+      playIfPaused()
+    }
+  }
+
+  fun refreshStorageVolumes() {
+    viewModelScope.launch {
+      val vols = withContext(Dispatchers.IO) { localAndUsbRepository.listStorageVolumes() }
+      _nasState.update { state ->
+        val updatedSelected =
+          state.selectedVolume?.let { sel ->
+            vols.firstOrNull { it.sourceId.equals(sel.sourceId, ignoreCase = true) }
+          }
+        state.copy(storageVolumes = vols, selectedVolume = updatedSelected)
+      }
+    }
+  }
+
+  fun setSourceTab(tab: SourceType) {
+    _nasState.update {
+      it.copy(
+        activeSourceTab = tab,
+        selectedHost = null,
+        selectedShare = null,
+        selectedVolume = null,
+        breadcrumbs = emptyList(),
+        entries = emptyList(),
+        errorMessage = null,
+      )
+    }
+    if (tab == SourceType.SMB) {
+      startZeroConfigDiscovery(autoStopAfterMs = 25_000L)
+    } else {
+      stopZeroConfigDiscovery()
+      refreshStorageVolumes()
     }
   }
 
@@ -350,8 +511,7 @@ class NtmifyViewModel(
   }
 
   fun commitQueueFilter() {
-    val query = queueSearchFlow.value.trim()
-    applyPlaybackFilterInternal(query)
+    applyPlaybackFilterInternal(queueSearchFlow.value.trim())
   }
 
   fun clearQueueFilter() {
@@ -387,7 +547,15 @@ class NtmifyViewModel(
       preferencesRepository.setActivePlaylistId(playlistId)
       queueSearchFlow.value = ""
       appliedFilterFlow.value = ""
-      val tracks = withContext(Dispatchers.IO) { playlistRepository.getTracksOnce(playlistId) }
+      hasNotifiedAllUnavailable = false
+      // Randomize the playlist every time playback of the playlist is started
+      val tracks =
+        withContext(Dispatchers.IO) {
+          if (autoPlay) playlistRepository.randomizeOnPlaylistStart(playlistId)
+          else playlistRepository.getTracksOnce(playlistId)
+        }
+      sourceAvailabilityMonitor.registerTracks(tracks)
+      queueCoordinator.setUnavailableSourceKeys(sourceAvailabilityMonitor.unavailableKeys.value)
       hasInitializedQueue = true
       playbackController.loadQueue(tracks, startIndex = 0, playWhenReady = autoPlay)
       scrollTriggerFlow.update { it + 1 }
@@ -396,6 +564,10 @@ class NtmifyViewModel(
   }
 
   fun playTrack(track: TrackEntity) {
+    if (track.id in uiState.value.unavailableTrackIds) {
+      _events.tryEmit(UiEvent.Message("This source is currently unavailable"))
+      return
+    }
     val pendingQuery = queueSearchFlow.value.trim()
     if (pendingQuery != appliedFilterFlow.value) {
       appliedFilterFlow.value = pendingQuery
@@ -408,8 +580,26 @@ class NtmifyViewModel(
     }
   }
 
+  fun playIfPaused() {
+    val state = uiState.value
+    if (state.allSourcesUnavailable) {
+      sourceAvailabilityMonitor.triggerImmediateRecheck()
+      return
+    }
+    if (state.playback.isPlaying) return
+    if (state.playback.currentTrackId == null && state.filteredQueueTracks.isNotEmpty()) {
+      playbackController.loadQueue(state.filteredQueueTracks, startIndex = 0, playWhenReady = true)
+    } else if (state.filteredQueueTracks.isNotEmpty()) {
+      playbackController.play()
+    }
+  }
+
   fun togglePlayPause() {
     val state = uiState.value
+    if (state.allSourcesUnavailable) {
+      sourceAvailabilityMonitor.triggerImmediateRecheck()
+      return
+    }
     if (state.playback.currentTrackId == null && state.filteredQueueTracks.isNotEmpty()) {
       playbackController.loadQueue(state.filteredQueueTracks, startIndex = 0, playWhenReady = true)
     } else {
@@ -528,6 +718,7 @@ class NtmifyViewModel(
         setNasTargetPlaylist(null)
       }
       if (wasActive) {
+        hasNotifiedAllUnavailable = false
         playbackController.loadQueue(emptyList(), playWhenReady = false)
         preferencesRepository.setActivePlaylistId(null)
       }
@@ -556,7 +747,134 @@ class NtmifyViewModel(
 
   fun dismissPlaybackError() = playbackController.clearError()
 
-  // --- ZeroConfig & SMB Browser Actions ---
+  // --- Local & USB Storage Browsing + SAF Permissions ---
+
+  fun openStorageVolume(volume: StorageVolumeInfo) {
+    _nasState.update {
+      it.copy(
+        activeSourceTab = volume.sourceType,
+        selectedHost = null,
+        selectedShare = null,
+        selectedVolume = volume,
+        breadcrumbs = emptyList(),
+        entries = emptyList(),
+        isLoadingEntries = true,
+        errorMessage = null,
+      )
+    }
+    loadLocalDirectory(volume, emptyList())
+  }
+
+  fun onSafTreeGranted(treeUri: Uri) {
+    localAndUsbRepository.takePersistableReadPermission(treeUri)
+    viewModelScope.launch {
+      val volId = LocalAndUsbRepository.extractStableVolumeIdFromUri(treeUri, appContext)
+      val sourceType =
+        if (volId.equals("primary", ignoreCase = true)) SourceType.LOCAL else SourceType.USB
+      val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrDefault("")
+      val relativePath = docId.substringAfter(':', "").trim('/')
+      val displayVol =
+        if (sourceType == SourceType.LOCAL) "Internal storage" else "USB drive ($volId)"
+      val label =
+        if (relativePath.isBlank()) displayVol else "$displayVol / $relativePath"
+      val target =
+        FolderScanTarget(
+          host = volId.ifBlank { "primary" },
+          displayName = displayVol,
+          port = 0,
+          shareName = treeUri.toString(),
+          relativePath = relativePath,
+          label = label,
+          sourceType = sourceType,
+          sourceId = volId.ifBlank { "primary" },
+          fallbackHost = "",
+          isSingleFile = false,
+        )
+      refreshStorageVolumes()
+      _nasState.update { cur ->
+        val updated = cur.selectedFolders.toMutableMap()
+        updated[target.folderKey] = target
+        cur.copy(selectedFolders = updated, errorMessage = null)
+      }
+      _events.tryEmit(UiEvent.Message("Added folder \"$label\""))
+    }
+  }
+
+  fun onSafFilesSelected(uris: List<Uri>) {
+    if (uris.isEmpty()) return
+    uris.forEach { localAndUsbRepository.takePersistableReadPermission(it) }
+    viewModelScope.launch {
+      var added = 0
+      val updated = _nasState.value.selectedFolders.toMutableMap()
+      for (uri in uris) {
+        val volId = LocalAndUsbRepository.extractStableVolumeIdFromUri(uri, appContext)
+          .ifBlank { "primary" }
+        val sourceType =
+          if (volId.equals("primary", ignoreCase = true)) SourceType.LOCAL else SourceType.USB
+        val displayName =
+          withContext(Dispatchers.IO) {
+            runCatching {
+              appContext.contentResolver.query(
+                uri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null,
+              )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            }.getOrNull()
+          } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "Audio file"
+        val volLabel =
+          if (sourceType == SourceType.LOCAL) "Device" else "USB ($volId)"
+        val target =
+          FolderScanTarget(
+            host = volId,
+            displayName = volLabel,
+            port = 0,
+            shareName = volLabel,
+            relativePath = uri.toString(),
+            label = "$volLabel / $displayName",
+            sourceType = sourceType,
+            sourceId = volId,
+            fallbackHost = "",
+            isSingleFile = true,
+          )
+        updated[target.folderKey] = target
+        added++
+      }
+      _nasState.update { it.copy(selectedFolders = updated, errorMessage = null) }
+      _events.tryEmit(UiEvent.Message("Selected $added file(s)"))
+    }
+  }
+
+  private fun loadLocalDirectory(volume: StorageVolumeInfo, breadcrumbs: List<String>) {
+    _nasState.update {
+      it.copy(
+        breadcrumbs = breadcrumbs,
+        isLoadingEntries = true,
+        errorMessage = null,
+      )
+    }
+    val relativePath = breadcrumbs.joinToString("/")
+    viewModelScope.launch {
+      localAndUsbRepository
+        .listDirectory(volume, relativePath)
+        .onSuccess { items ->
+          _nasState.update {
+            it.copy(entries = items, isLoadingEntries = false, errorMessage = null)
+          }
+        }
+        .onFailure { err ->
+          _nasState.update {
+            it.copy(
+              isLoadingEntries = false,
+              errorMessage = err.localizedMessage ?: "Unable to open folder",
+            )
+          }
+        }
+    }
+  }
+
+  // --- Network Discovery (IP-first + hostname fallback) & SMB Browser Actions ---
 
   fun startZeroConfigDiscovery(autoStopAfterMs: Long = 20_000L) {
     discoveryJob?.cancel()
@@ -565,6 +883,11 @@ class NtmifyViewModel(
     discoveryJob =
       viewModelScope.launch {
         zeroConfigDiscovery.discoverSmbServers().collect { hosts ->
+          hosts.forEach { host ->
+            if (host.fallbackHost.isNotBlank()) {
+              smbRepository.registerHostFallback(host.hostAddress, host.fallbackHost)
+            }
+          }
           _nasState.update { it.copy(discoveredHosts = hosts) }
         }
       }
@@ -590,7 +913,11 @@ class NtmifyViewModel(
     useGuest: Boolean = true,
     username: String = "",
     password: String = "",
+    fallbackHost: String = "",
   ) {
+    if (fallbackHost.isNotBlank()) {
+      smbRepository.registerHostFallback(hostAddress, fallbackHost)
+    }
     smbRepository.setCredentials(
       hostAddress,
       SmbCredentials(username = username, password = password, useGuest = useGuest),
@@ -602,9 +929,12 @@ class NtmifyViewModel(
         port = port,
         useGuest = useGuest,
         username = username,
+        fallbackHost = fallbackHost,
       )
     _nasState.update {
       it.copy(
+        activeSourceTab = SourceType.SMB,
+        selectedVolume = null,
         selectedHost = target,
         selectedShare = null,
         breadcrumbs = emptyList(),
@@ -624,10 +954,11 @@ class NtmifyViewModel(
           useGuest = useGuest,
           username = username,
           password = password,
+          fallbackHost = fallbackHost,
         )
       )
       smbRepository
-        .listShares(hostAddress, port)
+        .listShares(hostAddress, port, fallbackHost)
         .onSuccess { shareList ->
           _nasState.update {
             it.copy(shares = shareList, isLoadingEntries = false, errorMessage = null)
@@ -655,28 +986,44 @@ class NtmifyViewModel(
         errorMessage = null,
       )
     }
-    loadFolder(host, shareName, emptyList())
+    loadSmbFolder(host, shareName, emptyList())
   }
 
   fun openFolder(folderName: String) {
     val state = _nasState.value
+    val vol = state.selectedVolume
+    if (vol != null) {
+      loadLocalDirectory(vol, state.breadcrumbs + folderName)
+      return
+    }
     val host = state.selectedHost ?: return
     val share = state.selectedShare ?: return
-    val nextBreadcrumbs = state.breadcrumbs + folderName
-    loadFolder(host, share, nextBreadcrumbs)
+    loadSmbFolder(host, share, state.breadcrumbs + folderName)
   }
 
   fun navigateToBreadcrumb(index: Int) {
     val state = _nasState.value
+    val nextBreadcrumbs = if (index < 0) emptyList() else state.breadcrumbs.take(index + 1)
+    val vol = state.selectedVolume
+    if (vol != null) {
+      loadLocalDirectory(vol, nextBreadcrumbs)
+      return
+    }
     val host = state.selectedHost ?: return
     val share = state.selectedShare ?: return
-    val nextBreadcrumbs =
-      if (index < 0) emptyList() else state.breadcrumbs.take(index + 1)
-    loadFolder(host, share, nextBreadcrumbs)
+    loadSmbFolder(host, share, nextBreadcrumbs)
   }
 
   fun navigateUpNas(): Boolean {
     val state = _nasState.value
+    if (state.selectedVolume != null) {
+      if (state.breadcrumbs.isNotEmpty()) {
+        navigateToBreadcrumb(state.breadcrumbs.lastIndex - 1)
+        return true
+      }
+      _nasState.update { it.copy(selectedVolume = null, entries = emptyList(), errorMessage = null) }
+      return true
+    }
     if (state.selectedShare == null) {
       if (state.selectedHost != null) {
         _nasState.update {
@@ -701,7 +1048,7 @@ class NtmifyViewModel(
     return true
   }
 
-  private fun loadFolder(host: HostTarget, share: String, breadcrumbs: List<String>) {
+  private fun loadSmbFolder(host: HostTarget, share: String, breadcrumbs: List<String>) {
     _nasState.update {
       it.copy(
         breadcrumbs = breadcrumbs,
@@ -712,7 +1059,7 @@ class NtmifyViewModel(
     val relativePath = breadcrumbs.joinToString("\\")
     viewModelScope.launch {
       smbRepository
-        .listDirectory(host.hostAddress, host.port, share, relativePath)
+        .listDirectory(host.hostAddress, host.port, share, relativePath, host.fallbackHost)
         .onSuccess { items ->
           _nasState.update {
             it.copy(entries = items, isLoadingEntries = false, errorMessage = null)
@@ -729,7 +1076,7 @@ class NtmifyViewModel(
     }
   }
 
-  // --- Multi-Location Checkbox Folder Selection & Remembered Playlist Folders ---
+  // --- Multi-Location Checkbox Selection (Folders & Individual Files across Local, USB, SMB) ---
 
   fun openPlaylistFoldersInNas(playlistId: Long) {
     setNasTargetPlaylist(playlistId)
@@ -761,6 +1108,10 @@ class NtmifyViewModel(
               shareName = folder.shareName,
               relativePath = folder.relativePath,
               label = folder.label,
+              sourceType = SourceType.fromString(folder.sourceType),
+              sourceId = folder.sourceId,
+              fallbackHost = folder.fallbackHost,
+              isSingleFile = folder.isSingleFile,
             )
         }
       _nasState.update {
@@ -773,23 +1124,58 @@ class NtmifyViewModel(
     }
   }
 
+  fun toggleEntrySelection(item: SmbDirectoryItem) {
+    toggleSourceSelection(item.relativePath, item.name, isSingleFile = !item.isDirectory)
+  }
+
   fun toggleFolderSelection(relativePath: String, displaySegment: String) {
+    toggleSourceSelection(relativePath, displaySegment, isSingleFile = false)
+  }
+
+  private fun toggleSourceSelection(
+    relativePath: String,
+    displaySegment: String,
+    isSingleFile: Boolean,
+  ) {
     val state = _nasState.value
-    val host = state.selectedHost ?: return
-    val share = state.selectedShare ?: return
-    val normalized = SmbRepository.normalizeSmbPath(relativePath)
-    val label =
-      if (normalized.isEmpty()) "${host.displayName} / $share"
-      else "${host.displayName} / $share / ${normalized.replace('\\', '/')}"
+    val vol = state.selectedVolume
     val target =
-      FolderScanTarget(
-        host = host.hostAddress,
-        displayName = host.displayName,
-        port = host.port,
-        shareName = share,
-        relativePath = normalized,
-        label = label,
-      )
+      if (vol != null) {
+        val clean = relativePath.replace('\\', '/').trim('/')
+        val label = if (clean.isEmpty()) vol.label else "${vol.label} / $clean"
+        FolderScanTarget(
+          host = vol.sourceId,
+          displayName = vol.label,
+          port = 0,
+          shareName = vol.persistedTreeUri ?: vol.label,
+          relativePath = clean,
+          label = label,
+          sourceType = vol.sourceType,
+          sourceId = vol.sourceId,
+          fallbackHost = "",
+          isSingleFile = isSingleFile,
+        )
+      } else {
+        val host = state.selectedHost ?: return
+        val share = state.selectedShare ?: return
+        val normalized = SmbRepository.normalizeSmbPath(relativePath)
+        val label =
+          if (normalized.isEmpty()) "${host.displayName} / $share"
+          else "${host.displayName} / $share / ${normalized.replace('\\', '/')}"
+        FolderScanTarget(
+          host = host.hostAddress,
+          displayName = host.displayName,
+          port = host.port,
+          shareName = share,
+          relativePath = normalized,
+          label = label,
+          sourceType = SourceType.SMB,
+          sourceId = "${host.hostAddress}:${host.port}".lowercase(Locale.ROOT),
+          fallbackHost = host.fallbackHost,
+          isSingleFile = isSingleFile,
+        )
+      }
+
     _nasState.update { cur ->
       val updated = cur.selectedFolders.toMutableMap()
       if (target.folderKey in updated) {
@@ -803,10 +1189,15 @@ class NtmifyViewModel(
 
   fun toggleCurrentFolderSelection() {
     val state = _nasState.value
+    val vol = state.selectedVolume
+    if (vol != null) {
+      val rel = state.breadcrumbs.joinToString("/")
+      toggleSourceSelection(rel, state.breadcrumbs.lastOrNull() ?: vol.label, isSingleFile = false)
+      return
+    }
     val share = state.selectedShare ?: return
     val relPath = state.breadcrumbs.joinToString("\\")
-    val seg = state.breadcrumbs.lastOrNull() ?: share
-    toggleFolderSelection(relPath, seg)
+    toggleSourceSelection(relPath, state.breadcrumbs.lastOrNull() ?: share, isSingleFile = false)
   }
 
   fun removeSelectedFolder(folderKey: String) {
@@ -819,6 +1210,14 @@ class NtmifyViewModel(
 
   fun currentFolderKey(): String? {
     val state = _nasState.value
+    val vol = state.selectedVolume
+    if (vol != null) {
+      return LocalAndUsbRepository.buildLocalOrUsbFolderKey(
+        vol.sourceType,
+        vol.sourceId,
+        state.breadcrumbs.joinToString("/"),
+      )
+    }
     val host = state.selectedHost ?: return null
     val share = state.selectedShare ?: return null
     return SmbRepository.buildFolderKey(
@@ -826,6 +1225,27 @@ class NtmifyViewModel(
       host.port,
       share,
       state.breadcrumbs.joinToString("\\"),
+    )
+  }
+
+  fun buildEntryKey(item: SmbDirectoryItem): String {
+    val state = _nasState.value
+    val prefix = if (item.isDirectory) "" else "file:"
+    val vol = state.selectedVolume
+    if (vol != null) {
+      return prefix + LocalAndUsbRepository.buildLocalOrUsbFolderKey(
+        vol.sourceType,
+        vol.sourceId,
+        item.relativePath,
+      )
+    }
+    val host = state.selectedHost ?: return ""
+    val share = state.selectedShare ?: return ""
+    return prefix + SmbRepository.buildFolderKey(
+      host.hostAddress,
+      host.port,
+      share,
+      item.relativePath,
     )
   }
 
@@ -838,36 +1258,88 @@ class NtmifyViewModel(
       return "${checked.first().label.substringAfterLast(" / ")} + ${checked.size - 1}"
     }
     return state.breadcrumbs.lastOrNull()
+      ?: state.selectedVolume?.label
       ?: state.selectedShare
       ?: state.selectedHost?.displayName
       ?: "NTMify"
   }
 
-  fun applySelectedFoldersToNewPlaylist(playlistName: String) {
+  private fun currentSelectionOrFallbackTargets(): List<FolderScanTarget> {
     val state = _nasState.value
-    val targets =
-      if (state.selectedFolders.isNotEmpty()) {
-        state.selectedFolders.values.toList()
-      } else {
-        val host = state.selectedHost ?: return
-        val share = state.selectedShare ?: return
-        val rootPath = state.breadcrumbs.joinToString("\\")
-        val label =
-          (listOf(host.displayName, share) + state.breadcrumbs).joinToString(" / ")
-        listOf(
-          FolderScanTarget(
-            host = host.hostAddress,
-            displayName = host.displayName,
-            port = host.port,
-            shareName = share,
-            relativePath = rootPath,
-            label = label,
-          )
+    if (state.selectedFolders.isNotEmpty()) {
+      return state.selectedFolders.values.toList()
+    }
+    val vol = state.selectedVolume
+    if (vol != null) {
+      val rel = state.breadcrumbs.joinToString("/")
+      val label = if (rel.isEmpty()) vol.label else "${vol.label} / $rel"
+      return listOf(
+        FolderScanTarget(
+          host = vol.sourceId,
+          displayName = vol.label,
+          port = 0,
+          shareName = vol.persistedTreeUri ?: vol.label,
+          relativePath = rel,
+          label = label,
+          sourceType = vol.sourceType,
+          sourceId = vol.sourceId,
+          fallbackHost = "",
+          isSingleFile = false,
         )
-      }
+      )
+    }
+    val host = state.selectedHost ?: return emptyList()
+    val share = state.selectedShare ?: return emptyList()
+    val rootPath = state.breadcrumbs.joinToString("\\")
+    val label = (listOf(host.displayName, share) + state.breadcrumbs).joinToString(" / ")
+    return listOf(
+      FolderScanTarget(
+        host = host.hostAddress,
+        displayName = host.displayName,
+        port = host.port,
+        shareName = share,
+        relativePath = rootPath,
+        label = label,
+        sourceType = SourceType.SMB,
+        sourceId = "${host.hostAddress}:${host.port}".lowercase(Locale.ROOT),
+        fallbackHost = host.fallbackHost,
+        isSingleFile = false,
+      )
+    )
+  }
 
+  private suspend fun scanMixedTargets(
+    targets: List<FolderScanTarget>,
+    onProgress: (ScanProgress) -> Unit,
+  ): Result<com.example.smb.DeduplicationResult> {
+    val smbTargets = targets.filter { it.sourceType == SourceType.SMB }
+    val localTargets = targets.filter { it.sourceType != SourceType.SMB }
+    val combined = mutableListOf<com.example.smb.ScannedTrackCandidate>()
+
+    if (smbTargets.isNotEmpty()) {
+      val res = smbRepository.scanFoldersRecursively(smbTargets, onProgress)
+      if (res.isFailure) {
+        if (localTargets.isEmpty()) return res
+      } else {
+        combined.addAll(res.getOrThrow().uniqueTracks)
+      }
+    }
+    if (localTargets.isNotEmpty()) {
+      val res = localAndUsbRepository.scanTargets(localTargets, onProgress)
+      if (res.isFailure) {
+        if (combined.isEmpty()) return res
+      } else {
+        combined.addAll(res.getOrThrow().uniqueTracks)
+      }
+    }
+    return Result.success(com.example.smb.TrackDeduplicator.deduplicate(combined))
+  }
+
+  fun applySelectedFoldersToNewPlaylist(playlistName: String) {
+    val targets = currentSelectionOrFallbackTargets()
+    if (targets.isEmpty()) return
     val sourceLabel =
-      if (targets.size == 1) targets.first().label else "${targets.size} folders"
+      if (targets.size == 1) targets.first().label else "${targets.size} sources"
 
     scanJob?.cancel()
     _nasState.update {
@@ -875,17 +1347,16 @@ class NtmifyViewModel(
     }
     scanJob =
       viewModelScope.launch {
-        smbRepository
-          .scanFoldersRecursively(targets) { progress ->
-            _nasState.update { it.copy(scanProgress = progress) }
-          }
+        scanMixedTargets(targets) { progress ->
+          _nasState.update { it.copy(scanProgress = progress) }
+        }
           .onSuccess { dedupeResult ->
             if (dedupeResult.uniqueTracks.isEmpty()) {
               _nasState.update {
                 it.copy(
                   isScanning = false,
                   scanProgress = null,
-                  errorMessage = "No supported audio files found in selected folders.",
+                  errorMessage = "No supported audio files found in the selected sources.",
                 )
               }
               return@onSuccess
@@ -924,7 +1395,7 @@ class NtmifyViewModel(
               it.copy(
                 isScanning = false,
                 scanProgress = null,
-                errorMessage = err.localizedMessage ?: "Folder scan failed",
+                errorMessage = err.localizedMessage ?: "Scan failed",
               )
             }
           }
@@ -939,21 +1410,7 @@ class NtmifyViewModel(
     val removedKeys = savedKeys.filter { it !in selectedMap }
     val addedTargets =
       if (selectedMap.isEmpty() && state.savedPlaylistFolders.isEmpty()) {
-        val host = state.selectedHost ?: return
-        val share = state.selectedShare ?: return
-        val rootPath = state.breadcrumbs.joinToString("\\")
-        val label =
-          (listOf(host.displayName, share) + state.breadcrumbs).joinToString(" / ")
-        listOf(
-          FolderScanTarget(
-            host = host.hostAddress,
-            displayName = host.displayName,
-            port = host.port,
-            shareName = share,
-            relativePath = rootPath,
-            label = label,
-          )
-        )
+        currentSelectionOrFallbackTargets()
       } else {
         selectedMap.values.filter { it.folderKey !in savedKeys }
       }
@@ -975,7 +1432,7 @@ class NtmifyViewModel(
           var skippedCount = 0
           if (addedTargets.isNotEmpty()) {
             val result =
-              smbRepository.scanFoldersRecursively(addedTargets) { progress ->
+              scanMixedTargets(addedTargets) { progress ->
                 _nasState.update { it.copy(scanProgress = progress) }
               }
             val dedupeResult = result.getOrThrow()
@@ -1000,16 +1457,15 @@ class NtmifyViewModel(
             )
           }
 
-          // Reload active playback queue and autostart so updated folders take effect immediately
           selectPlaylist(playlistId, autoPlay = true)
 
           val summaryParts = buildList {
             if (addedCount > 0) add("+$addedCount tracks")
-            if (removedKeys.isNotEmpty()) add("-${removedKeys.size} folder(s)")
+            if (removedKeys.isNotEmpty()) add("-${removedKeys.size} source(s)")
             if (skippedCount > 0) add("$skippedCount duplicates skipped")
           }
           val msg =
-            if (summaryParts.isEmpty()) "Playlist folders up to date"
+            if (summaryParts.isEmpty()) "Playlist sources are up to date"
             else "Updated playlist: ${summaryParts.joinToString(" • ")}"
           _events.tryEmit(UiEvent.Message(msg))
         } catch (err: Exception) {
@@ -1017,7 +1473,7 @@ class NtmifyViewModel(
             it.copy(
               isScanning = false,
               scanProgress = null,
-              errorMessage = err.localizedMessage ?: "Failed to update playlist folders",
+              errorMessage = err.localizedMessage ?: "Failed to update playlist sources",
             )
           }
         }
@@ -1042,9 +1498,13 @@ class NtmifyViewModel(
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
           return NtmifyViewModel(
+            appContext = app.applicationContext,
             playlistRepository = app.playlistRepository,
             preferencesRepository = app.preferencesRepository,
             smbRepository = app.smbRepository,
+            localAndUsbRepository = app.localAndUsbRepository,
+            sourceAvailabilityMonitor = app.sourceAvailabilityMonitor,
+            queueCoordinator = app.queueCoordinator,
             zeroConfigDiscovery = app.zeroConfigDiscovery,
             playbackController = app.playbackController,
           ) as T

@@ -5,6 +5,9 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -28,6 +31,19 @@ import com.example.ui.theme.NtmifyTheme
 class MainActivity : ComponentActivity() {
 
   private var fullscreenActive: Boolean = true
+  private lateinit var app: NtmifyApplication
+  private var activeViewModel: NtmifyViewModel? = null
+
+  private val remoteScanHandler = Handler(Looper.getMainLooper())
+  private var pendingScanKeyCode: Int? = null
+  private var isHoldingScanKey = false
+  private var scanHoldRunnable: Runnable? = null
+
+  private companion object {
+    const val SCAN_HOLD_THRESHOLD_MS = 450L
+    const val SCAN_REPEAT_INTERVAL_MS = 250L
+    const val SCAN_STEP_MS = 10_000L
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -54,10 +70,11 @@ class MainActivity : ComponentActivity() {
     applyFullscreen(true)
     window.decorView.post { applyFullscreen(fullscreenActive) }
 
-    val app = application as NtmifyApplication
+    app = application as NtmifyApplication
 
     setContent {
       val vm: NtmifyViewModel = viewModel(factory = NtmifyViewModel.factory(app))
+      activeViewModel = vm
       val uiState by vm.uiState.collectAsStateWithLifecycle()
       val nasState by vm.nasState.collectAsStateWithLifecycle()
 
@@ -117,8 +134,28 @@ class MainActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
+    if (::app.isInitialized) {
+      app.playbackController.reconnectIfNeeded()
+    }
     applyFullscreen(fullscreenActive)
     window.decorView.post { applyFullscreen(fullscreenActive) }
+  }
+
+  override fun onPause() {
+    cancelPendingScanKey()
+    super.onPause()
+  }
+
+  override fun onDestroy() {
+    cancelPendingScanKey()
+    super.onDestroy()
+  }
+
+  private fun cancelPendingScanKey() {
+    scanHoldRunnable?.let { remoteScanHandler.removeCallbacks(it) }
+    scanHoldRunnable = null
+    pendingScanKeyCode = null
+    isHoldingScanKey = false
   }
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -126,6 +163,79 @@ class MainActivity : ComponentActivity() {
     if (hasFocus) {
       applyFullscreen(fullscreenActive)
     }
+  }
+
+  override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    val keyCode = event.keyCode
+    // Scan (Fast-Forward / Rewind) buttons default to skipping tracks on a short press
+    // and only scan (seek +/-10s repeatedly) while held down.
+    if (
+      (keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD ||
+        keyCode == KeyEvent.KEYCODE_MEDIA_REWIND) && ::app.isInitialized
+    ) {
+      val isForward = keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+      val stepMs = if (isForward) SCAN_STEP_MS else -SCAN_STEP_MS
+      when (event.action) {
+        KeyEvent.ACTION_DOWN -> {
+          if (event.repeatCount == 0 && pendingScanKeyCode != keyCode) {
+            cancelPendingScanKey()
+            pendingScanKeyCode = keyCode
+            isHoldingScanKey = false
+            val runnable =
+              object : Runnable {
+                override fun run() {
+                  if (pendingScanKeyCode != keyCode) return
+                  isHoldingScanKey = true
+                  app.playbackController.seekBy(stepMs)
+                  remoteScanHandler.postDelayed(this, SCAN_REPEAT_INTERVAL_MS)
+                }
+              }
+            scanHoldRunnable = runnable
+            remoteScanHandler.postDelayed(runnable, SCAN_HOLD_THRESHOLD_MS)
+          }
+          return true
+        }
+        KeyEvent.ACTION_UP -> {
+          val wasHolding = isHoldingScanKey
+          val wasThisKey = pendingScanKeyCode == keyCode
+          cancelPendingScanKey()
+          if (wasThisKey && !wasHolding && !event.isCanceled) {
+            if (isForward) app.playbackController.skipNext()
+            else app.playbackController.skipPrevious()
+          }
+          return true
+        }
+      }
+      return true
+    }
+
+    val isMediaKey =
+      keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+        keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
+        keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE ||
+        keyCode == KeyEvent.KEYCODE_MEDIA_NEXT ||
+        keyCode == KeyEvent.KEYCODE_MEDIA_PREVIOUS ||
+        keyCode == KeyEvent.KEYCODE_MEDIA_STEP_FORWARD ||
+        keyCode == KeyEvent.KEYCODE_MEDIA_STEP_BACKWARD ||
+        keyCode == KeyEvent.KEYCODE_MEDIA_STOP
+    if (isMediaKey && ::app.isInitialized) {
+      if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+        when (keyCode) {
+          KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ->
+            activeViewModel?.togglePlayPause() ?: app.playbackController.togglePlayPause()
+          KeyEvent.KEYCODE_MEDIA_PLAY ->
+            activeViewModel?.playIfPaused() ?: app.playbackController.play()
+          KeyEvent.KEYCODE_MEDIA_PAUSE,
+          KeyEvent.KEYCODE_MEDIA_STOP -> app.playbackController.pause()
+          KeyEvent.KEYCODE_MEDIA_NEXT,
+          KeyEvent.KEYCODE_MEDIA_STEP_FORWARD -> app.playbackController.skipNext()
+          KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+          KeyEvent.KEYCODE_MEDIA_STEP_BACKWARD -> app.playbackController.skipPrevious()
+        }
+      }
+      return true
+    }
+    return super.dispatchKeyEvent(event)
   }
 
   private fun applyFullscreen(enabled: Boolean) {

@@ -82,7 +82,7 @@ fun SyncedLyricsPanel(
             color = MaterialTheme.colorScheme.onSurface,
           )
           Text(
-            text = "Supports .lrc sidecars beside your music files or embedded LRC / USLT / SYLT tags.",
+            text = "Supports .lrc sidecar files next to your music or embedded lyrics tags.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -97,7 +97,7 @@ fun SyncedLyricsPanel(
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Text(
-            text = if (lyrics.isSynced) "Synced Lyrics (tap a line to seek)" else "Lyrics (unsynced)",
+            text = if (lyrics.isSynced) "Synced lyrics (select a line to seek)" else "Lyrics (unsynced)",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -105,7 +105,7 @@ fun SyncedLyricsPanel(
 
         LazyColumn(
           state = listState,
-          contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+          contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
           verticalArrangement = Arrangement.spacedBy(6.dp),
           modifier = Modifier.fillMaxSize().testTag("lyrics_list"),
         ) {
@@ -126,6 +126,7 @@ fun SyncedLyricsPanel(
               modifier =
                 Modifier.fillMaxWidth()
                   .clip(RoundedCornerShape(10.dp))
+                  .tvFocusRing(RoundedCornerShape(10.dp))
                   .clickable(enabled = line.isTimed) { onSeekTo(line.timeMs) }
                   .heightIn(min = 48.dp)
                   .padding(horizontal = 10.dp, vertical = 8.dp),
@@ -156,12 +157,12 @@ fun LiveLyricCaption(
   modifier: Modifier = Modifier,
 ) {
   val lyrics by lyricsFlow.collectAsStateWithLifecycle()
-  if (!lyrics.isSynced || lyrics.lines.isEmpty()) return
+  if (lyrics.lines.isEmpty()) return
 
   val progress by progressFlow.collectAsStateWithLifecycle()
-  val idx = lyrics.activeLineIndexAt(progress.positionMs)
+  val idx = if (lyrics.isSynced) lyrics.activeLineIndexAt(progress.positionMs) else 0
   val lineText =
-    if (idx >= 0) lyrics.lines[idx].text
+    if (idx >= 0 && idx < lyrics.lines.size) lyrics.lines[idx].text
     else lyrics.lines.firstOrNull()?.text ?: ""
 
   if (lineText.isBlank()) return
@@ -170,7 +171,11 @@ fun LiveLyricCaption(
     onClick = onClick,
     shape = RoundedCornerShape(10.dp),
     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
-    modifier = modifier.heightIn(min = 48.dp).testTag("live_lyric_caption"),
+    modifier =
+      modifier
+        .heightIn(min = 48.dp)
+        .tvFocusRing(RoundedCornerShape(10.dp))
+        .testTag("live_lyric_caption"),
   ) {
     Row(
       modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),

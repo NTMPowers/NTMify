@@ -1,6 +1,14 @@
 package com.example.ui
 
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,9 +19,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -22,8 +33,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -35,21 +44,45 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.ThemeMode
 import com.example.lyrics.ParsedLyrics
+import com.example.playback.NtmifyPlaybackService
 import com.example.playback.PlaybackProgress
+import com.example.ui.components.computeTvScaleFactor
+import com.example.ui.components.rememberIsTelevision
+import com.example.ui.components.tvFocusRing
 import com.example.ui.screens.NasBrowserPane
 import com.example.ui.screens.PlayerAndQueuePane
 import com.example.ui.screens.PlaylistsPane
+import kotlin.system.exitProcess
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -97,9 +130,77 @@ fun NtmifyApp(
     }
   }
 
-  // Return to Player tab on Back from secondary tabs (Playlists / NAS root)
+  val context = LocalContext.current
+  val isTv = rememberIsTelevision()
+  val audioPermission =
+    remember {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        Manifest.permission.READ_MEDIA_AUDIO
+      } else {
+        Manifest.permission.READ_EXTERNAL_STORAGE
+      }
+    }
+  var requestedAudioPermission by rememberSaveable { mutableStateOf(false) }
+  val audioPermissionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      if (granted) {
+        viewModel.refreshStorageVolumes()
+      }
+    }
+  LaunchedEffect(Unit) {
+    val hasPermission =
+      ContextCompat.checkSelfPermission(context, audioPermission) == PackageManager.PERMISSION_GRANTED
+    if (!hasPermission && !requestedAudioPermission) {
+      requestedAudioPermission = true
+      audioPermissionLauncher.launch(audioPermission)
+    }
+  }
+  var showExitConfirm by remember { mutableStateOf(false) }
+  val filterFocusRequester = remember { FocusRequester() }
+  val playPauseFocusRequester = remember { FocusRequester() }
+  var focusNowPlayingTrigger by remember { mutableIntStateOf(0) }
+
+  val onDpadRightFromTopRail: () -> Boolean = {
+    if (isTv && uiState.destination == AppDestination.PLAYER && uiState.queueTracks.isNotEmpty()) {
+      runCatching { filterFocusRequester.requestFocus() }.isSuccess
+    } else {
+      false
+    }
+  }
+  val onDpadRightFromBottomRail: () -> Boolean = {
+    if (isTv && uiState.destination == AppDestination.PLAYER) {
+      runCatching { playPauseFocusRequester.requestFocus() }.isSuccess
+    } else {
+      false
+    }
+  }
+
+  LaunchedEffect(showExitConfirm) {
+    if (showExitConfirm) {
+      delay(3_000L)
+      showExitConfirm = false
+    }
+  }
+
+  // Return to Player tab on Back from secondary tabs (Playlists / Files root)
   BackHandler(enabled = uiState.destination != AppDestination.PLAYER) {
+    showExitConfirm = false
     viewModel.setDestination(AppDestination.PLAYER)
+  }
+
+  // On TV root screen: first Back shows confirmation box, second Back closes & kills the app
+  BackHandler(enabled = isTv && uiState.destination == AppDestination.PLAYER) {
+    if (showExitConfirm) {
+      showExitConfirm = false
+      runCatching {
+        context.stopService(Intent(context, NtmifyPlaybackService::class.java))
+      }
+      val activity = context as? Activity
+      activity?.finishAndRemoveTask() ?: activity?.finishAffinity()
+      exitProcess(0)
+    } else {
+      showExitConfirm = true
+    }
   }
 
   val scaffoldInsets =
@@ -109,115 +210,146 @@ fun NtmifyApp(
     color = MaterialTheme.colorScheme.background,
     modifier = Modifier.fillMaxSize(),
   ) {
+    // Measure raw window bounds so density scaling produces DeX-like proportions on 1080p/4K TVs
+    // without adding any overscan padding (Google TV OS handles overscan). S10 and DeX stay 100% untouched.
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-      val useRail = maxWidth >= 720.dp
-
-      if (useRail) {
-        Scaffold(
-          containerColor = MaterialTheme.colorScheme.background,
-          snackbarHost = { SnackbarHost(snackbarHostState) },
-          contentWindowInsets = scaffoldInsets,
-        ) { innerPadding ->
-          Row(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-            NavigationRail(
-              containerColor = MaterialTheme.colorScheme.surface,
-              modifier = Modifier.fillMaxHeight(),
-            ) {
-              Spacer(Modifier.padding(top = 8.dp))
-              NavigationRailItem(
-                selected = uiState.destination == AppDestination.PLAYER,
-                onClick = { viewModel.setDestination(AppDestination.PLAYER) },
-                icon = {
-                  Icon(
-                    painterResource(R.drawable.ic_library_music),
-                    contentDescription = stringResource(R.string.nav_player),
-                  )
-                },
-                label = { Text(stringResource(R.string.nav_player)) },
-                modifier = Modifier.testTag("nav_player"),
-              )
-              NavigationRailItem(
-                selected = uiState.destination == AppDestination.PLAYLISTS,
-                onClick = { viewModel.setDestination(AppDestination.PLAYLISTS) },
-                icon = {
-                  Icon(
-                    painterResource(R.drawable.ic_queue_music),
-                    contentDescription = stringResource(R.string.nav_playlists),
-                  )
-                },
-                label = { Text(stringResource(R.string.nav_playlists)) },
-                modifier = Modifier.testTag("nav_playlists"),
-              )
-              NavigationRailItem(
-                selected = uiState.destination == AppDestination.NAS,
-                onClick = { viewModel.setDestination(AppDestination.NAS) },
-                icon = {
-                  Icon(
-                    painterResource(R.drawable.ic_folder_open),
-                    contentDescription = stringResource(R.string.nav_nas),
-                  )
-                },
-                label = { Text(stringResource(R.string.nav_nas)) },
-                modifier = Modifier.testTag("nav_nas"),
-              )
-
-              Spacer(Modifier.weight(1f))
-
-              Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(bottom = 16.dp),
-              ) {
-                IconButton(
-                  onClick = { viewModel.toggleFullscreen() },
-                  modifier = Modifier.testTag("fullscreen_toggle_button"),
-                ) {
-                  Icon(
-                    painter =
-                      painterResource(
-                        if (uiState.isFullscreen) R.drawable.ic_fullscreen_exit
-                        else R.drawable.ic_fullscreen
-                      ),
-                    contentDescription = stringResource(R.string.action_fullscreen),
-                    tint =
-                      if (uiState.isFullscreen) MaterialTheme.colorScheme.primary
-                      else MaterialTheme.colorScheme.onSurfaceVariant,
-                  )
-                }
-                IconButton(
-                  onClick = { viewModel.toggleKeepScreenOn() },
-                  modifier = Modifier.testTag("rail_keep_screen_on"),
-                ) {
-                  Icon(
-                    painter = painterResource(R.drawable.ic_brightness_high),
-                    contentDescription = stringResource(R.string.action_keep_screen_on),
-                    tint =
-                      if (uiState.preferences.keepScreenOnWhilePlaying) MaterialTheme.colorScheme.primary
-                      else MaterialTheme.colorScheme.onSurfaceVariant,
-                  )
-                }
-                IconButton(
-                  onClick = { viewModel.toggleTheme(isDark) },
-                  modifier = Modifier.testTag("theme_toggle_button"),
-                ) {
-                  Icon(
-                    painter = painterResource(if (isDark) R.drawable.ic_light_mode else R.drawable.ic_dark_mode),
-                    contentDescription = stringResource(R.string.action_theme_toggle),
-                  )
-                }
-              }
-            }
-
-            VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            DestinationContent(
-              uiState = uiState,
-              nasState = nasState,
-              playbackProgress = playbackProgress,
-              currentLyrics = currentLyrics,
-              viewModel = viewModel,
-              modifier = Modifier.weight(1f).fillMaxHeight(),
+      val baseDensity = LocalDensity.current
+      val appDensity =
+        remember(isTv, baseDensity, maxWidth, maxHeight) {
+          if (isTv) {
+            val tvScale = computeTvScaleFactor(maxWidth.value, maxHeight.value)
+            Density(
+              density = baseDensity.density * tvScale,
+              fontScale = baseDensity.fontScale,
             )
+          } else {
+            baseDensity
+          }
+        }
+
+      CompositionLocalProvider(LocalDensity provides appDensity) {
+        Box(modifier = Modifier.fillMaxSize()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+          val useRail = maxWidth >= 720.dp
+
+          if (useRail) {
+            Scaffold(
+              containerColor = MaterialTheme.colorScheme.background,
+              snackbarHost = { SnackbarHost(snackbarHostState) },
+              contentWindowInsets = scaffoldInsets,
+            ) { innerPadding ->
+              Row(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                Surface(
+                  color = MaterialTheme.colorScheme.surface,
+                  modifier = Modifier.width(88.dp).fillMaxHeight(),
+                ) {
+                  Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxSize().padding(vertical = 12.dp),
+                  ) {
+                    NtmifyRailItem(
+                      selected = uiState.destination == AppDestination.PLAYER,
+                      onClick = { viewModel.setDestination(AppDestination.PLAYER) },
+                      iconRes = R.drawable.ic_library_music,
+                      label = stringResource(R.string.nav_player),
+                      onMoveRight = onDpadRightFromTopRail,
+                      testTag = "nav_player",
+                    )
+                    NtmifyRailItem(
+                      selected = uiState.destination == AppDestination.PLAYLISTS,
+                      onClick = { viewModel.setDestination(AppDestination.PLAYLISTS) },
+                      iconRes = R.drawable.ic_queue_music,
+                      label = stringResource(R.string.nav_playlists),
+                      onMoveRight = onDpadRightFromTopRail,
+                      testTag = "nav_playlists",
+                    )
+                    NtmifyRailItem(
+                      selected = uiState.destination == AppDestination.NAS,
+                      onClick = { viewModel.setDestination(AppDestination.NAS) },
+                      iconRes = R.drawable.ic_folder_open,
+                      label = stringResource(R.string.nav_nas),
+                      onMoveRight = onDpadRightFromTopRail,
+                      testTag = "nav_nas",
+                    )
+
+                    Spacer(Modifier.weight(1f))
+
+                    Column(
+                      horizontalAlignment = Alignment.CenterHorizontally,
+                      verticalArrangement = Arrangement.spacedBy(8.dp),
+                      modifier = Modifier.padding(bottom = 16.dp),
+                    ) {
+                      if (!isTv) {
+                        IconButton(
+                          onClick = { viewModel.toggleFullscreen() },
+                          modifier = Modifier.tvFocusRing(RoundedCornerShape(24.dp)).testTag("fullscreen_toggle_button"),
+                        ) {
+                          Icon(
+                            painter =
+                              painterResource(
+                                if (uiState.isFullscreen) R.drawable.ic_fullscreen_exit
+                                else R.drawable.ic_fullscreen
+                              ),
+                            contentDescription = stringResource(R.string.action_fullscreen),
+                            tint =
+                              if (uiState.isFullscreen) MaterialTheme.colorScheme.primary
+                              else MaterialTheme.colorScheme.onSurfaceVariant,
+                          )
+                        }
+                      }
+                      IconButton(
+                        onClick = { viewModel.toggleKeepScreenOn() },
+                        modifier =
+                          Modifier.onPreviewKeyEvent { ev ->
+                              if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionRight) {
+                                onDpadRightFromBottomRail()
+                              } else false
+                            }
+                            .tvFocusRing(RoundedCornerShape(24.dp))
+                            .testTag("rail_keep_screen_on"),
+                      ) {
+                        Icon(
+                          painter = painterResource(R.drawable.ic_brightness_high),
+                          contentDescription = stringResource(R.string.action_keep_screen_on),
+                          tint =
+                            if (uiState.preferences.keepScreenOnWhilePlaying) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                      }
+                      IconButton(
+                        onClick = { viewModel.toggleTheme(isDark) },
+                        modifier =
+                          Modifier.onPreviewKeyEvent { ev ->
+                              if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionRight) {
+                                onDpadRightFromBottomRail()
+                              } else false
+                            }
+                            .tvFocusRing(RoundedCornerShape(24.dp))
+                            .testTag("theme_toggle_button"),
+                      ) {
+                        Icon(
+                          painter = painterResource(if (isDark) R.drawable.ic_light_mode else R.drawable.ic_dark_mode),
+                          contentDescription = stringResource(R.string.action_theme_toggle),
+                        )
+                      }
+                    }
+                  }
+                }
+
+                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                DestinationContent(
+                  uiState = uiState,
+                  nasState = nasState,
+                  playbackProgress = playbackProgress,
+                  currentLyrics = currentLyrics,
+                  viewModel = viewModel,
+                  filterFocusRequester = filterFocusRequester,
+                  playPauseFocusRequester = playPauseFocusRequester,
+                  focusNowPlayingTrigger = focusNowPlayingTrigger,
+                  onRequestFocusNowPlaying = { focusNowPlayingTrigger++ },
+                  modifier = Modifier.weight(1f).fillMaxHeight(),
+                )
           }
         }
       } else {
@@ -229,15 +361,17 @@ fun NtmifyApp(
                 title = { Text(stringResource(R.string.app_name)) },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
                 actions = {
-                  IconButton(
-                    onClick = { viewModel.toggleFullscreen() },
-                    modifier = Modifier.testTag("fullscreen_toggle_button"),
-                  ) {
-                    Icon(
-                      painter = painterResource(R.drawable.ic_fullscreen),
-                      contentDescription = stringResource(R.string.action_fullscreen),
-                      tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                  if (!isTv) {
+                    IconButton(
+                      onClick = { viewModel.toggleFullscreen() },
+                      modifier = Modifier.testTag("fullscreen_toggle_button"),
+                    ) {
+                      Icon(
+                        painter = painterResource(R.drawable.ic_fullscreen),
+                        contentDescription = stringResource(R.string.action_fullscreen),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                      )
+                    }
                   }
                   IconButton(
                     onClick = { viewModel.toggleKeepScreenOn() },
@@ -320,6 +454,10 @@ fun NtmifyApp(
               playbackProgress = playbackProgress,
               currentLyrics = currentLyrics,
               viewModel = viewModel,
+              filterFocusRequester = filterFocusRequester,
+              playPauseFocusRequester = playPauseFocusRequester,
+              focusNowPlayingTrigger = focusNowPlayingTrigger,
+              onRequestFocusNowPlaying = { focusNowPlayingTrigger++ },
               modifier = Modifier.fillMaxSize(),
             )
 
@@ -351,22 +489,120 @@ fun NtmifyApp(
                       contentDescription = stringResource(R.string.action_theme_toggle),
                     )
                   }
-                  IconButton(
-                    onClick = { viewModel.toggleFullscreen() },
-                    modifier = Modifier.testTag("fullscreen_toggle_button"),
-                  ) {
-                    Icon(
-                      painter = painterResource(R.drawable.ic_fullscreen_exit),
-                      contentDescription = stringResource(R.string.action_fullscreen),
-                      tint = MaterialTheme.colorScheme.primary,
-                    )
+                  if (!isTv) {
+                    IconButton(
+                      onClick = { viewModel.toggleFullscreen() },
+                      modifier = Modifier.testTag("fullscreen_toggle_button"),
+                    ) {
+                      Icon(
+                        painter = painterResource(R.drawable.ic_fullscreen_exit),
+                        contentDescription = stringResource(R.string.action_fullscreen),
+                        tint = MaterialTheme.colorScheme.primary,
+                      )
+                    }
                   }
                 }
               }
             }
+            }
           }
         }
+        }
+        if (showExitConfirm && isTv) {
+          Surface(
+            shape = RoundedCornerShape(16.dp),
+            tonalElevation = 8.dp,
+            shadowElevation = 12.dp,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier =
+              Modifier.align(Alignment.Center)
+                .padding(24.dp)
+                .testTag("tv_exit_confirm_dialog"),
+          ) {
+            Column(
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+              modifier = Modifier.padding(horizontal = 32.dp, vertical = 22.dp),
+            ) {
+              Text(
+                text = "Press Back again to exit",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = "This will close NTMify and stop playback.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        }
+        }
       }
+    }
+  }
+}
+
+/**
+ * Custom navigation rail item with pixel-symmetric top and bottom padding inside the focus ring,
+ * avoiding Material 3 NavigationRailItem's asymmetric internal indicator spacing.
+ */
+@Composable
+private fun NtmifyRailItem(
+  selected: Boolean,
+  onClick: () -> Unit,
+  iconRes: Int,
+  label: String,
+  onMoveRight: () -> Boolean = { false },
+  testTag: String,
+) {
+  Surface(
+    onClick = onClick,
+    shape = RoundedCornerShape(16.dp),
+    color = Color.Transparent,
+    modifier =
+      Modifier.fillMaxWidth()
+        .padding(horizontal = 6.dp, vertical = 4.dp)
+        .onPreviewKeyEvent { ev ->
+          if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionRight) {
+            onMoveRight()
+          } else false
+        }
+        .tvFocusRing(RoundedCornerShape(16.dp))
+        .testTag(testTag),
+  ) {
+    Column(
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 10.dp),
+    ) {
+      Box(
+        contentAlignment = Alignment.Center,
+        modifier =
+          Modifier.width(56.dp)
+            .height(32.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(
+              if (selected) MaterialTheme.colorScheme.secondaryContainer
+              else Color.Transparent
+            ),
+      ) {
+        Icon(
+          painter = painterResource(iconRes),
+          contentDescription = label,
+          tint =
+            if (selected) MaterialTheme.colorScheme.onSecondaryContainer
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelMedium,
+        color =
+          if (selected) MaterialTheme.colorScheme.onSurface
+          else MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+      )
     }
   }
 }
@@ -378,6 +614,10 @@ private fun DestinationContent(
   playbackProgress: StateFlow<PlaybackProgress>,
   currentLyrics: StateFlow<ParsedLyrics>,
   viewModel: NtmifyViewModel,
+  filterFocusRequester: FocusRequester? = null,
+  playPauseFocusRequester: FocusRequester? = null,
+  focusNowPlayingTrigger: Int = 0,
+  onRequestFocusNowPlaying: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   when (uiState.destination) {
@@ -401,6 +641,10 @@ private fun DestinationContent(
         onCommitSearchFilter = viewModel::commitQueueFilter,
         onClearSearchFilter = viewModel::clearQueueFilter,
         onBrowseNasClick = { viewModel.setDestination(AppDestination.NAS) },
+        filterFocusRequester = filterFocusRequester,
+        playPauseFocusRequester = playPauseFocusRequester,
+        focusNowPlayingTrigger = focusNowPlayingTrigger,
+        onRequestFocusNowPlaying = onRequestFocusNowPlaying,
         modifier = modifier,
       )
 
@@ -423,6 +667,12 @@ private fun DestinationContent(
         playlists = uiState.playlists,
         suggestedPlaylistName = viewModel.suggestedPlaylistName(),
         currentFolderKey = viewModel.currentFolderKey(),
+        buildEntryKey = viewModel::buildEntryKey,
+        onSelectSourceTab = viewModel::setSourceTab,
+        onRefreshVolumes = viewModel::refreshStorageVolumes,
+        onOpenVolume = viewModel::openStorageVolume,
+        onSafTreeGranted = viewModel::onSafTreeGranted,
+        onSafFilesSelected = viewModel::onSafFilesSelected,
         onRescanLan = { viewModel.startZeroConfigDiscovery() },
         onConnectHost = viewModel::connectToHost,
         onOpenShare = viewModel::openShare,
@@ -430,7 +680,7 @@ private fun DestinationContent(
         onNavigateToBreadcrumb = viewModel::navigateToBreadcrumb,
         onNavigateUp = viewModel::navigateUpNas,
         onSelectTargetPlaylist = viewModel::setNasTargetPlaylist,
-        onToggleFolderSelection = viewModel::toggleFolderSelection,
+        onToggleEntrySelection = viewModel::toggleEntrySelection,
         onToggleCurrentFolderSelection = viewModel::toggleCurrentFolderSelection,
         onRemoveSelectedFolder = viewModel::removeSelectedFolder,
         onApplyNewPlaylist = viewModel::applySelectedFoldersToNewPlaylist,

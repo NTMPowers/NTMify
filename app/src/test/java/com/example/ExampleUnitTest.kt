@@ -2,14 +2,23 @@ package com.example
 
 import com.example.data.QueueRandomizer
 import com.example.data.RepeatModePref
+import com.example.data.SourceType
 import com.example.data.TrackEntity
 import com.example.lyrics.LyricsParser
+import com.example.playback.AudioFormatInfo
 import com.example.playback.PlaybackQueueCoordinator
+import com.example.playback.formatAudioCodec
 import com.example.smb.ScannedTrackCandidate
 import com.example.smb.TrackDeduplicator
+import com.example.smb.ZeroConfigDiscovery
+import com.example.source.LocalAndUsbRepository
+import com.example.source.SourceConfig
+import com.example.ui.components.computeTvScaleFactor
+import com.example.ui.screens.formatTrackLocation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -40,13 +49,24 @@ class ExampleUnitTest {
       artworkPath = null,
     )
 
-  private fun track(id: Long, order: Int) =
+  private fun track(
+    id: Long,
+    order: Int,
+    sourceType: SourceType = SourceType.SMB,
+    host: String = "nas",
+    sourceId: String = "nas:445",
+  ) =
     TrackEntity(
       id = id,
       playlistId = 1L,
-      smbUri = "smb://nas:445/music/$id.flac",
-      host = "nas",
-      port = 445,
+      smbUri =
+        when (sourceType) {
+          SourceType.SMB -> "smb://$host:445/music/$id.flac"
+          SourceType.LOCAL -> "file:///storage/emulated/0/Music/$id.flac"
+          SourceType.USB -> "file:///storage/$sourceId/Music/$id.flac"
+        },
+      host = host,
+      port = if (sourceType == SourceType.SMB) 445 else 0,
       shareName = "music",
       relativePath = "$id.flac",
       fileName = "$id.flac",
@@ -60,6 +80,8 @@ class ExampleUnitTest {
       artworkPath = null,
       originalOrder = order,
       playOrder = order,
+      sourceType = sourceType.name,
+      sourceId = sourceId,
     )
 
   @Test
@@ -133,6 +155,139 @@ class ExampleUnitTest {
 
     val nextAfterEnd = coordinator.nextAfterTrackId(4000L)
     assertEquals(1L, nextAfterEnd?.id)
+  }
+
+  @Test
+  fun coordinator_skipsUnavailableSourcesAndHandlesAllUnavailable() {
+    val localTrack = track(1L, 0, sourceType = SourceType.LOCAL, host = "primary", sourceId = "primary")
+    val smbTrack = track(2L, 1, sourceType = SourceType.SMB, host = "192.168.1.10", sourceId = "192.168.1.10:445")
+    val usbTrack = track(3L, 2, sourceType = SourceType.USB, host = "ABCD-1234", sourceId = "ABCD-1234")
+
+    val coordinator = PlaybackQueueCoordinator()
+    coordinator.setRepeatMode(RepeatModePref.ALL)
+    coordinator.setQueue(listOf(localTrack, smbTrack, usbTrack), startIndex = 0)
+    coordinator.setUnavailableSourceKeys(setOf(smbTrack.availabilityKey, usbTrack.availabilityKey))
+
+    assertTrue(coordinator.hasAnyAvailableTrack())
+    val window = coordinator.buildRollingWindow()
+    assertEquals(listOf(1L), window.items.map { it.id })
+    assertEquals(1L, coordinator.advanceToNextAvailable(afterTrackId = 1L)?.id)
+
+    coordinator.setUnavailableSourceKeys(
+      setOf(localTrack.availabilityKey, smbTrack.availabilityKey, usbTrack.availabilityKey)
+    )
+    assertFalse(coordinator.hasAnyAvailableTrack())
+    assertTrue(coordinator.buildRollingWindow().items.isEmpty())
+    assertNull(coordinator.advanceToNextAvailable(afterTrackId = 1L))
+  }
+
+  @Test
+  fun sourceConfig_exponentialBackoffCapsAtMaximum() {
+    assertEquals(SourceConfig.INITIAL_RETRY_BACKOFF_MS, SourceConfig.computeBackoffMs(1))
+    assertEquals(SourceConfig.INITIAL_RETRY_BACKOFF_MS * 2, SourceConfig.computeBackoffMs(2))
+    assertEquals(SourceConfig.INITIAL_RETRY_BACKOFF_MS * 4, SourceConfig.computeBackoffMs(3))
+    assertEquals(SourceConfig.MAX_RETRY_BACKOFF_MS, SourceConfig.computeBackoffMs(10))
+    assertEquals(SourceConfig.MAX_RETRY_BACKOFF_MS, SourceConfig.computeBackoffMs(50))
+  }
+
+  @Test
+  fun zeroConfig_ordersNumericIpFirstWithHostnameFallback() {
+    assertEquals(
+      listOf("192.168.1.50", "truenas.local"),
+      ZeroConfigDiscovery.orderConnectionTargets("192.168.1.50", "truenas.local"),
+    )
+    assertEquals(
+      listOf("10.0.0.12", "media.local"),
+      ZeroConfigDiscovery.orderConnectionTargets("media.local", "10.0.0.12"),
+    )
+    assertEquals(
+      listOf("192.168.1.50"),
+      ZeroConfigDiscovery.orderConnectionTargets("192.168.1.50", "192.168.1.50"),
+    )
+  }
+
+  @Test
+  fun localAndUsb_extractsStableVolumeIdFromSafDocId() {
+    assertEquals("ABCD-1234", LocalAndUsbRepository.extractStableVolumeIdFromDocId("abcd-1234:Music/Rock"))
+    assertEquals("primary", LocalAndUsbRepository.extractStableVolumeIdFromDocId("primary:Music"))
+    assertEquals("E1F2-9988", LocalAndUsbRepository.extractStableVolumeIdFromDocId("E1F2-9988%3A"))
+    assertEquals("primary", LocalAndUsbRepository.extractStableVolumeIdFromDocId("audio:12345"))
+    assertEquals("primary", LocalAndUsbRepository.extractStableVolumeIdFromDocId("msf:9876"))
+    assertEquals("", LocalAndUsbRepository.extractStableVolumeIdFromDocId("no-colon-doc-id"))
+  }
+
+  @Test
+  fun localAndUsb_mapsRelativePathInsideSafTreeDocId() {
+    assertEquals("Rock", LocalAndUsbRepository.relativePathInsideTreeDocId("primary:Music", "Music/Rock"))
+    assertEquals("", LocalAndUsbRepository.relativePathInsideTreeDocId("primary:Music", "Music"))
+    assertEquals("Music/Rock", LocalAndUsbRepository.relativePathInsideTreeDocId("primary:", "Music/Rock"))
+    assertNull(LocalAndUsbRepository.relativePathInsideTreeDocId("primary:Music", "Download/Song"))
+    assertEquals("Albums/2025", LocalAndUsbRepository.relativePathInsideTreeDocId("ABCD-1234%3AMusic", "music/Albums/2025"))
+  }
+
+  @Test
+  fun formatAudioCodec_formatsLiveMetadataAndExtensionFallbacks() {
+    assertEquals(
+      "FLAC • 44.1 kHz • Stereo",
+      formatAudioCodec(
+        "track.flac",
+        AudioFormatInfo(trackId = 1L, mimeType = "audio/flac", sampleRateHz = 44100, channelCount = 2),
+      ),
+    )
+    assertEquals(
+      "MP3 • 320 kbps • 48 kHz • Stereo",
+      formatAudioCodec(
+        "song.mp3",
+        AudioFormatInfo(trackId = 2L, mimeType = "audio/mpeg", bitrateBps = 320_000, sampleRateHz = 48000, channelCount = 2),
+      ),
+    )
+    assertEquals("Ogg Vorbis", formatAudioCodec("ambient.ogg", null))
+    assertEquals("WAV", formatAudioCodec("master.wav", null))
+  }
+
+  @Test
+  fun formatTrackLocation_removesFilenameForAllSourceTypes() {
+    val localNested =
+      track(1L, 0, sourceType = SourceType.LOCAL, host = "primary", sourceId = "primary").copy(
+        relativePath = "Music/Nordic/track.flac",
+        fileName = "track.flac",
+      )
+    assertEquals("primary/Music/Nordic", formatTrackLocation(localNested))
+
+    val smbNested =
+      track(2L, 0, sourceType = SourceType.SMB, host = "192.168.1.50", sourceId = "192.168.1.50:445").copy(
+        shareName = "Media",
+        relativePath = "Rock\\Classic\\song.mp3",
+        fileName = "song.mp3",
+      )
+    assertEquals("smb://192.168.1.50/Media/Rock/Classic", formatTrackLocation(smbNested))
+
+    val smbRoot =
+      track(3L, 0, sourceType = SourceType.SMB, host = "192.168.1.50", sourceId = "192.168.1.50:445").copy(
+        shareName = "Music",
+        relativePath = "song.mp3",
+        fileName = "song.mp3",
+      )
+    assertEquals("smb://192.168.1.50/Music", formatTrackLocation(smbRoot))
+
+    val usbNested =
+      track(4L, 0, sourceType = SourceType.USB, host = "ABCD-1234", sourceId = "ABCD-1234").copy(
+        relativePath = "Audio/Live/set.flac",
+        fileName = "set.flac",
+      )
+    assertEquals("Drive ABCD-1234: Audio/Live", formatTrackLocation(usbNested))
+  }
+
+  @Test
+  fun tvScaleFactor_scalesStandardTvDownAndLeavesDexSizeAtOne() {
+    // 1080p / 4K Google TV (960x540 dp after density) scales down cleanly (~0.545x -> 1760x990 dp)
+    val tvScale = computeTvScaleFactor(rawWidthDp = 960f, rawHeightDp = 540f)
+    assertTrue("Expected TV scale around 0.545, got $tvScale", tvScale in 0.52f..0.58f)
+    // 720p TV (1280x720 dp)
+    val hdScale = computeTvScaleFactor(rawWidthDp = 1280f, rawHeightDp = 720f)
+    assertTrue("Expected 720p TV scale around 0.727, got $hdScale", hdScale in 0.70f..0.76f)
+    // Large DeX / desktop display (>=1760x990 dp) stays 1.0f
+    assertEquals(1f, computeTvScaleFactor(rawWidthDp = 1920f, rawHeightDp = 1200f), 0.001f)
   }
 
   @Test

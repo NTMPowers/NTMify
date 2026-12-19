@@ -1,5 +1,6 @@
 package com.example.smb
 
+import com.example.data.SourceType
 import java.util.Locale
 
 data class ScannedTrackCandidate(
@@ -19,6 +20,10 @@ data class ScannedTrackCandidate(
   val artworkPath: String?,
   val sourceFolderKey: String = "",
   val lyricsPath: String? = null,
+  val sourceType: SourceType = SourceType.SMB,
+  val sourceId: String = "",
+  val fallbackHost: String = "",
+  val isSingleFile: Boolean = false,
 )
 
 data class DeduplicationResult(
@@ -80,7 +85,14 @@ object TrackDeduplicator {
         else -> 1_000_000_000L
       }
     val artBonus = if (!track.artworkPath.isNullOrBlank()) 500_000_000L else 0L
-    return formatTier + artBonus + track.fileSizeBytes.coerceAtMost(499_999_999L)
+    // Prefer local/USB over SMB slightly on identical quality
+    val localityBonus =
+      when (track.sourceType) {
+        SourceType.LOCAL -> 2L
+        SourceType.USB -> 1L
+        SourceType.SMB -> 0L
+      }
+    return formatTier + artBonus + track.fileSizeBytes.coerceAtMost(499_999_990L) + localityBonus
   }
 
   fun normalize(input: String): String {

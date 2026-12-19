@@ -102,7 +102,7 @@ interface PlaylistDao {
     return insertTrack(track.copy(id = 0L))
   }
 
-  // Remembered folders per playlist
+  // Remembered sources (folders & single files) per playlist
   @Query("SELECT * FROM playlist_folders WHERE playlistId = :playlistId ORDER BY addedAt ASC")
   fun observePlaylistFolders(playlistId: Long): Flow<List<PlaylistFolderEntity>>
 
@@ -132,7 +132,7 @@ interface PlaylistDao {
     TrackEntity::class,
     SavedHostEntity::class,
   ],
-  version = 2,
+  version = 3,
   exportSchema = false,
 )
 abstract class NtmifyDatabase : RoomDatabase() {
@@ -173,6 +173,39 @@ abstract class NtmifyDatabase : RoomDatabase() {
         }
       }
 
+    val MIGRATION_2_3 =
+      object : Migration(2, 3) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL(
+            "ALTER TABLE `tracks` ADD COLUMN `sourceType` TEXT NOT NULL DEFAULT 'SMB'"
+          )
+          db.execSQL(
+            "ALTER TABLE `tracks` ADD COLUMN `sourceId` TEXT NOT NULL DEFAULT ''"
+          )
+          db.execSQL(
+            "ALTER TABLE `tracks` ADD COLUMN `fallbackHost` TEXT NOT NULL DEFAULT ''"
+          )
+          db.execSQL(
+            "ALTER TABLE `tracks` ADD COLUMN `isSingleFile` INTEGER NOT NULL DEFAULT 0"
+          )
+          db.execSQL(
+            "ALTER TABLE `playlist_folders` ADD COLUMN `sourceType` TEXT NOT NULL DEFAULT 'SMB'"
+          )
+          db.execSQL(
+            "ALTER TABLE `playlist_folders` ADD COLUMN `sourceId` TEXT NOT NULL DEFAULT ''"
+          )
+          db.execSQL(
+            "ALTER TABLE `playlist_folders` ADD COLUMN `fallbackHost` TEXT NOT NULL DEFAULT ''"
+          )
+          db.execSQL(
+            "ALTER TABLE `playlist_folders` ADD COLUMN `isSingleFile` INTEGER NOT NULL DEFAULT 0"
+          )
+          db.execSQL(
+            "ALTER TABLE `saved_hosts` ADD COLUMN `fallbackHost` TEXT NOT NULL DEFAULT ''"
+          )
+        }
+      }
+
     fun getInstance(context: Context): NtmifyDatabase {
       return instance
         ?: synchronized(this) {
@@ -182,7 +215,7 @@ abstract class NtmifyDatabase : RoomDatabase() {
               NtmifyDatabase::class.java,
               "ntmify_music.db",
             )
-              .addMigrations(MIGRATION_1_2)
+              .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
               .build()
               .also { instance = it }
         }

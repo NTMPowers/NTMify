@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
@@ -46,6 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.PlaylistSummary
+import com.example.ui.components.tvFocusRing
 
 @Composable
 fun PlaylistsPane(
@@ -75,7 +77,7 @@ fun PlaylistsPane(
           style = MaterialTheme.typography.headlineMedium,
         )
         Text(
-          text = "${playlists.size} saved playlists",
+          text = "${playlists.size} saved ${if (playlists.size == 1) "playlist" else "playlists"}",
           style = MaterialTheme.typography.bodyMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -83,19 +85,22 @@ fun PlaylistsPane(
       Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         OutlinedButton(
           onClick = onBrowseNasClick,
-          modifier = Modifier.heightIn(min = 48.dp),
+          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
         ) {
           Icon(painterResource(R.drawable.ic_folder_open), contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(Modifier.width(8.dp))
-          Text("Scan NAS")
+          Text("Browse files")
         }
         Button(
           onClick = { showCreateDialog = true },
-          modifier = Modifier.heightIn(min = 48.dp).testTag("new_playlist_button"),
+          modifier =
+            Modifier.heightIn(min = 48.dp)
+              .tvFocusRing(RoundedCornerShape(24.dp))
+              .testTag("new_playlist_button"),
         ) {
           Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(Modifier.width(8.dp))
-          Text("New Playlist")
+          Text("New playlist")
         }
       }
     }
@@ -110,15 +115,17 @@ fun PlaylistsPane(
           text = "No playlists created yet",
           style = MaterialTheme.typography.titleLarge,
         )
-        Spacer(Modifier.width(8.dp))
         Text(
-          text = "Browse your TrueNAS shares to automatically build randomized playlists.",
+          text = "Open Files to add music from this device, USB drives, or network file shares.",
           style = MaterialTheme.typography.bodyLarge,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
           modifier = Modifier.padding(top = 6.dp, bottom = 16.dp),
         )
-        Button(onClick = onBrowseNasClick, modifier = Modifier.heightIn(min = 48.dp)) {
-          Text("Browse TrueNAS")
+        Button(
+          onClick = onBrowseNasClick,
+          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
+        ) {
+          Text("Browse files")
         }
       }
     } else {
@@ -148,7 +155,7 @@ fun PlaylistsPane(
 
   if (showCreateDialog) {
     PlaylistNameDialog(
-      title = "New Playlist",
+      title = "New playlist",
       initialName = "",
       confirmLabel = "Create",
       onDismiss = { showCreateDialog = false },
@@ -161,7 +168,7 @@ fun PlaylistsPane(
 
   renamingPlaylist?.let { target ->
     PlaylistNameDialog(
-      title = "Rename Playlist",
+      title = "Rename playlist",
       initialName = target.name,
       confirmLabel = "Save",
       onDismiss = { renamingPlaylist = null },
@@ -176,19 +183,25 @@ fun PlaylistsPane(
     AlertDialog(
       onDismissRequest = { deletingPlaylist = null },
       title = { Text("Delete playlist?") },
-      text = { Text("Remove \"${target.name}\" (${target.trackCount} tracks) from this device? Your NAS music files are untouched.") },
+      text = {
+        Text("Remove \"${target.name}\" (${target.trackCount} tracks) from this device? Your music files will not be deleted.")
+      },
       confirmButton = {
         TextButton(
           onClick = {
             deletingPlaylist = null
             onDeletePlaylist(target.id)
-          }
+          },
+          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
         ) {
           Text("Delete", color = MaterialTheme.colorScheme.error)
         }
       },
       dismissButton = {
-        TextButton(onClick = { deletingPlaylist = null }) {
+        TextButton(
+          onClick = { deletingPlaylist = null },
+          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
+        ) {
           Text("Cancel")
         }
       },
@@ -213,7 +226,10 @@ private fun PlaylistCard(
           if (isActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
           else MaterialTheme.colorScheme.surfaceContainerLow,
       ),
-    modifier = Modifier.fillMaxWidth().testTag("playlist_card_${playlist.id}"),
+    modifier =
+      Modifier.fillMaxWidth()
+        .tvFocusRing(RoundedCornerShape(12.dp))
+        .testTag("playlist_card_${playlist.id}"),
   ) {
     Column(
       modifier = Modifier.padding(18.dp),
@@ -240,16 +256,25 @@ private fun PlaylistCard(
           )
         }
         Row {
-          IconButton(onClick = onManageFolders, modifier = Modifier.testTag("manage_folders_${playlist.id}")) {
+          IconButton(
+            onClick = onManageFolders,
+            modifier = Modifier.tvFocusRing(RoundedCornerShape(24.dp)).testTag("manage_folders_${playlist.id}"),
+          ) {
             Icon(
               painter = painterResource(R.drawable.ic_folder_open),
               contentDescription = stringResource(R.string.action_manage_folders),
             )
           }
-          IconButton(onClick = onRename, modifier = Modifier.testTag("rename_playlist_${playlist.id}")) {
+          IconButton(
+            onClick = onRename,
+            modifier = Modifier.tvFocusRing(RoundedCornerShape(24.dp)).testTag("rename_playlist_${playlist.id}"),
+          ) {
             Icon(Icons.Outlined.Edit, contentDescription = "Rename playlist")
           }
-          IconButton(onClick = onDelete, modifier = Modifier.testTag("delete_playlist_${playlist.id}")) {
+          IconButton(
+            onClick = onDelete,
+            modifier = Modifier.tvFocusRing(RoundedCornerShape(24.dp)).testTag("delete_playlist_${playlist.id}"),
+          ) {
             Icon(Icons.Outlined.Delete, contentDescription = "Delete playlist")
           }
         }
@@ -271,7 +296,7 @@ private fun PlaylistCard(
             modifier = Modifier.size(16.dp),
           )
           Text(
-            text = "${playlist.trackCount} tracks",
+            text = "${playlist.trackCount} ${if (playlist.trackCount == 1) "track" else "tracks"}",
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -279,11 +304,11 @@ private fun PlaylistCard(
 
         FilledTonalButton(
           onClick = onPlay,
-          modifier = Modifier.heightIn(min = 48.dp),
+          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
         ) {
           Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(Modifier.width(6.dp))
-          Text(if (isActive) "Now Playing" else "Play")
+          Text(if (isActive) "Now playing" else "Play")
         }
       }
     }
@@ -315,13 +340,16 @@ fun PlaylistNameDialog(
       Button(
         onClick = { onConfirm(text) },
         enabled = text.isNotBlank(),
-        modifier = Modifier.heightIn(min = 48.dp),
+        modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
       ) {
         Text(confirmLabel)
       }
     },
     dismissButton = {
-      TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp)) {
+      TextButton(
+        onClick = onDismiss,
+        modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
+      ) {
         Text("Cancel")
       }
     },

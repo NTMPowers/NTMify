@@ -5,6 +5,17 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
+enum class SourceType {
+  SMB,
+  LOCAL,
+  USB;
+
+  companion object {
+    fun fromString(raw: String?): SourceType =
+      entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: SMB
+  }
+}
+
 @Entity(tableName = "playlists")
 data class PlaylistEntity(
   @PrimaryKey(autoGenerate = true) val id: Long = 0L,
@@ -37,6 +48,10 @@ data class PlaylistFolderEntity(
   val folderKey: String,
   val label: String,
   val addedAt: Long = System.currentTimeMillis(),
+  val sourceType: String = SourceType.SMB.name,
+  val sourceId: String = "",
+  val fallbackHost: String = "",
+  val isSingleFile: Boolean = false,
 )
 
 @Entity(
@@ -72,7 +87,22 @@ data class TrackEntity(
   val playOrder: Int,
   val sourceFolderKey: String = "",
   val lyricsPath: String? = null,
-)
+  val sourceType: String = SourceType.SMB.name,
+  val sourceId: String = "",
+  val fallbackHost: String = "",
+  val isSingleFile: Boolean = false,
+) {
+  val parsedSourceType: SourceType
+    get() = SourceType.fromString(sourceType)
+
+  val availabilityKey: String
+    get() =
+      when (parsedSourceType) {
+        SourceType.LOCAL -> "local:primary"
+        SourceType.USB -> "usb:${sourceId.ifBlank { host }.uppercase()}"
+        SourceType.SMB -> "smb:${sourceId.ifBlank { "$host:$port" }.lowercase()}"
+      }
+}
 
 @Entity(tableName = "saved_hosts")
 data class SavedHostEntity(
@@ -83,6 +113,7 @@ data class SavedHostEntity(
   val username: String = "",
   val password: String = "",
   val lastConnectedAt: Long = System.currentTimeMillis(),
+  val fallbackHost: String = "",
 )
 
 data class PlaylistSummary(

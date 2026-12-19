@@ -26,6 +26,8 @@ class PlaylistRepository(private val dao: PlaylistDao) {
   suspend fun getPlaylistFoldersOnce(playlistId: Long): List<PlaylistFolderEntity> =
     dao.getPlaylistFolders(playlistId)
 
+  suspend fun getPlaylistOnce(playlistId: Long): PlaylistEntity? = dao.getPlaylist(playlistId)
+
   suspend fun getTracksOnce(playlistId: Long): List<TrackEntity> = dao.getTracks(playlistId)
 
   suspend fun updateTrackLyricsPath(trackId: Long, lyricsPath: String?) {
@@ -60,6 +62,10 @@ class PlaylistRepository(private val dao: PlaylistDao) {
             relativePath = target.relativePath,
             folderKey = target.folderKey,
             label = target.label,
+            sourceType = target.sourceType.name,
+            sourceId = target.sourceId,
+            fallbackHost = target.fallbackHost,
+            isSingleFile = target.isSingleFile,
           )
         }
       )
@@ -87,6 +93,10 @@ class PlaylistRepository(private val dao: PlaylistDao) {
           playOrder = index,
           sourceFolderKey = c.sourceFolderKey,
           lyricsPath = c.lyricsPath,
+          sourceType = c.sourceType.name,
+          sourceId = c.sourceId.ifBlank { defaultSourceId(c.sourceType, c.host, c.port) },
+          fallbackHost = c.fallbackHost,
+          isSingleFile = c.isSingleFile,
         )
       }
 
@@ -130,6 +140,10 @@ class PlaylistRepository(private val dao: PlaylistDao) {
             artworkPath = track.artworkPath,
             sourceFolderKey = track.sourceFolderKey,
             lyricsPath = track.lyricsPath,
+            sourceType = track.parsedSourceType,
+            sourceId = track.sourceId,
+            fallbackHost = track.fallbackHost,
+            isSingleFile = track.isSingleFile,
           )
         )
       }
@@ -163,14 +177,18 @@ class PlaylistRepository(private val dao: PlaylistDao) {
               relativePath = target.relativePath,
               folderKey = target.folderKey,
               label = target.label,
+              sourceType = target.sourceType.name,
+              sourceId = target.sourceId,
+              fallbackHost = target.fallbackHost,
+              isSingleFile = target.isSingleFile,
             )
           }
       if (newFolderEntities.isNotEmpty()) {
         dao.insertPlaylistFolders(newFolderEntities)
-        val totalFolders = currentFolders.size + newFolderEntities.size
+        val totalSources = currentFolders.size + newFolderEntities.size
         dao.updatePlaylistSourceLabel(
           playlistId,
-          if (totalFolders == 1) newFolderEntities.first().label else "$totalFolders folders",
+          if (totalSources == 1) newFolderEntities.first().label else "$totalSources sources",
         )
       }
     }
@@ -199,6 +217,10 @@ class PlaylistRepository(private val dao: PlaylistDao) {
           playOrder = startPlay + offset,
           sourceFolderKey = c.sourceFolderKey,
           lyricsPath = c.lyricsPath,
+          sourceType = c.sourceType.name,
+          sourceId = c.sourceId.ifBlank { defaultSourceId(c.sourceType, c.host, c.port) },
+          fallbackHost = c.fallbackHost,
+          isSingleFile = c.isSingleFile,
         )
       }
 
@@ -228,7 +250,7 @@ class PlaylistRepository(private val dao: PlaylistDao) {
       when (remainingFolders.size) {
         0 -> "Custom"
         1 -> remainingFolders.first().label
-        else -> "${remainingFolders.size} folders"
+        else -> "${remainingFolders.size} sources"
       }
     dao.updatePlaylistSourceLabel(playlistId, label)
   }
@@ -236,7 +258,7 @@ class PlaylistRepository(private val dao: PlaylistDao) {
   suspend fun createEmptyPlaylist(name: String): Long {
     return dao.insertPlaylist(
       PlaylistEntity(
-        name = name.trim().ifBlank { "Untitled Playlist" },
+        name = name.trim().ifBlank { "Untitled playlist" },
         sourceLabel = "Custom",
         isRandomMode = true,
       )
@@ -257,6 +279,19 @@ class PlaylistRepository(private val dao: PlaylistDao) {
   suspend fun rerandomizePlaylist(playlistId: Long, activeTrackId: Long?): List<TrackEntity> {
     val tracks = dao.getTracks(playlistId)
     val shuffled = QueueRandomizer.rerandomize(tracks, anchorTrackId = activeTrackId)
+    dao.setPlaylistRandomMode(playlistId, true)
+    dao.updatePlayOrders(shuffled.map { it.id to it.playOrder })
+    return shuffled
+  }
+
+  /**
+   * Freshly randomizes the entire playlist when playback of the playlist starts.
+   * Respects the playlist's mode only when explicitly turned off; otherwise always shuffles.
+   */
+  suspend fun randomizeOnPlaylistStart(playlistId: Long): List<TrackEntity> {
+    val tracks = dao.getTracks(playlistId)
+    if (tracks.isEmpty()) return emptyList()
+    val shuffled = QueueRandomizer.shuffleAll(tracks)
     dao.setPlaylistRandomMode(playlistId, true)
     dao.updatePlayOrders(shuffled.map { it.id to it.playOrder })
     return shuffled
@@ -290,4 +325,11 @@ class PlaylistRepository(private val dao: PlaylistDao) {
   }
 
   suspend fun getSavedHostsOnce(): List<SavedHostEntity> = dao.getSavedHostsOnce()
+
+  private fun defaultSourceId(type: SourceType, host: String, port: Int): String =
+    when (type) {
+      SourceType.LOCAL -> "primary"
+      SourceType.USB -> host.uppercase()
+      SourceType.SMB -> "$host:$port".lowercase()
+    }
 }

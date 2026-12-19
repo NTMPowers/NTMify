@@ -6,6 +6,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.session.SessionCommand
 import com.example.data.RepeatModePref
+import com.example.data.SourceType
 import com.example.data.TrackEntity
 import java.io.File
 import kotlin.math.min
@@ -17,6 +18,8 @@ object PlaybackCommands {
   const val ACTION_REMOVE_TRACK = "com.example.playback.REMOVE_TRACK"
   const val ACTION_INSERT_TRACK = "com.example.playback.INSERT_TRACK"
   const val ACTION_SET_REPEAT_MODE = "com.example.playback.SET_REPEAT_MODE"
+  const val ACTION_RESUME_AFTER_RECOVERY = "com.example.playback.RESUME_AFTER_RECOVERY"
+  const val ACTION_STOP_ALL_UNAVAILABLE = "com.example.playback.STOP_ALL_UNAVAILABLE"
 
   const val ARG_START_INDEX = "start_index"
   const val ARG_PLAY_WHEN_READY = "play_when_ready"
@@ -32,6 +35,8 @@ object PlaybackCommands {
       SessionCommand(ACTION_REMOVE_TRACK, Bundle.EMPTY),
       SessionCommand(ACTION_INSERT_TRACK, Bundle.EMPTY),
       SessionCommand(ACTION_SET_REPEAT_MODE, Bundle.EMPTY),
+      SessionCommand(ACTION_RESUME_AFTER_RECOVERY, Bundle.EMPTY),
+      SessionCommand(ACTION_STOP_ALL_UNAVAILABLE, Bundle.EMPTY),
     )
 }
 
@@ -45,11 +50,13 @@ data class RollingWindow(
  * In-process thread-safe queue coordinator shared between [com.example.ui.NtmifyViewModel],
  * [PlaybackController], and [NtmifyPlaybackService].
  *
- * Keeps multi-thousand-track playlists in memory while feeding [androidx.media3.exoplayer.ExoPlayer]
- * only a small rolling window of lightweight [MediaItem]s (avoiding Binder IPC crashes and
- * keeping track transitions instantaneous).
+ * Keeps multi-thousand-track mixed-source playlists in memory while feeding ExoPlayer only a
+ * bounded rolling window of *available* [MediaItem]s so unavailable SMB shares or disconnected
+ * USB drives are skipped instantaneously without blocking or crashing playback.
  */
-class PlaybackQueueCoordinator {
+class PlaybackQueueCoordinator(
+  private val uriResolver: ((TrackEntity) -> Uri?)? = null,
+) {
 
   companion object {
     const val WINDOW_PREV_COUNT = 2
@@ -61,26 +68,53 @@ class PlaybackQueueCoordinator {
   private var tracks: List<TrackEntity> = emptyList()
   private var currentIndex: Int = 0
   private var repeatMode: RepeatModePref = RepeatModePref.ALL
+  private var unavailableKeys: Set<String> = emptySet()
+
+  fun setUnavailableSourceKeys(keys: Set<String>) {
+    synchronized(lock) {
+      unavailableKeys = keys.toSet()
+    }
+  }
+
+  fun getUnavailableSourceKeys(): Set<String> = synchronized(lock) { unavailableKeys }
+
+  fun isTrackAvailable(track: TrackEntity): Boolean =
+    synchronized(lock) { track.availabilityKey !in unavailableKeys }
+
+  fun hasAnyAvailableTrack(): Boolean =
+    synchronized(lock) { tracks.any { it.availabilityKey !in unavailableKeys } }
+
+  fun getTrackById(trackId: Long?): TrackEntity? =
+    synchronized(lock) {
+      if (trackId == null) null else tracks.firstOrNull { it.id == trackId }
+    }
 
   fun setQueue(newTracks: List<TrackEntity>, startIndex: Int) {
     synchronized(lock) {
       tracks = newTracks.toList()
-      currentIndex =
-        if (tracks.isEmpty()) 0 else startIndex.coerceIn(0, tracks.lastIndex)
+      if (tracks.isEmpty()) {
+        currentIndex = 0
+        return
+      }
+      val desired = startIndex.coerceIn(0, tracks.lastIndex)
+      currentIndex = findNearestAvailableFromLocked(desired) ?: desired
     }
   }
 
   fun syncReordered(reorderedTracks: List<TrackEntity>, anchorTrackId: Long?) {
     synchronized(lock) {
       tracks = reorderedTracks.toList()
-      currentIndex =
-        if (tracks.isEmpty()) {
-          0
-        } else if (anchorTrackId != null) {
+      if (tracks.isEmpty()) {
+        currentIndex = 0
+        return
+      }
+      val desired =
+        if (anchorTrackId != null) {
           tracks.indexOfFirst { it.id == anchorTrackId }.takeIf { it >= 0 } ?: 0
         } else {
           0
         }
+      currentIndex = findNearestAvailableFromLocked(desired) ?: desired
     }
   }
 
@@ -89,6 +123,35 @@ class PlaybackQueueCoordinator {
       if (tracks.isEmpty()) return null
       currentIndex = index.coerceIn(0, tracks.lastIndex)
       return tracks[currentIndex]
+    }
+  }
+
+  fun advanceToNextAvailable(afterTrackId: Long? = null): TrackEntity? {
+    synchronized(lock) {
+      val total = tracks.size
+      if (total == 0) return null
+      val startIdx =
+        if (afterTrackId != null) {
+          tracks.indexOfFirst { it.id == afterTrackId }.takeIf { it >= 0 } ?: currentIndex
+        } else {
+          currentIndex
+        }
+      for (offset in 1..total) {
+        val candidateIdx =
+          if (repeatMode == RepeatModePref.ALL) {
+            (startIdx + offset) % total
+          } else {
+            val next = startIdx + offset
+            if (next >= total) return null
+            next
+          }
+        val candidate = tracks[candidateIdx]
+        if (candidate.availabilityKey !in unavailableKeys) {
+          currentIndex = candidateIdx
+          return candidate
+        }
+      }
+      return null
     }
   }
 
@@ -112,8 +175,14 @@ class PlaybackQueueCoordinator {
 
   fun getSize(): Int = synchronized(lock) { tracks.size }
 
+  fun getAvailableCount(): Int =
+    synchronized(lock) { tracks.count { it.availabilityKey !in unavailableKeys } }
+
   fun getCurrentTrackId(): Long? =
     synchronized(lock) { tracks.getOrNull(currentIndex)?.id }
+
+  fun getCurrentTrack(): TrackEntity? =
+    synchronized(lock) { tracks.getOrNull(currentIndex) }
 
   fun removeTrack(trackId: Long): Int? {
     synchronized(lock) {
@@ -145,21 +214,36 @@ class PlaybackQueueCoordinator {
     }
   }
 
+  fun resolveUri(track: TrackEntity): Uri? = uriResolver?.invoke(track)
+
   fun buildRollingWindow(): RollingWindow {
     synchronized(lock) {
-      val total = tracks.size
+      val available = tracks.filter { it.availabilityKey !in unavailableKeys }
+      val total = available.size
       if (total == 0) {
         return RollingWindow(emptyList(), 0, useNativeLoopAll = false)
       }
+
+      val activeTrack = tracks.getOrNull(currentIndex)
+      val cur =
+        if (activeTrack != null) {
+          available.indexOfFirst { it.id == activeTrack.id }.takeIf { it >= 0 } ?: 0
+        } else {
+          0
+        }
+      // Keep currentIndex synced with the actual active playable track
+      tracks.indexOfFirst { it.id == available[cur].id }.takeIf { it >= 0 }?.let {
+        currentIndex = it
+      }
+
       if (total <= FULL_TIMELINE_THRESHOLD) {
         return RollingWindow(
-          items = tracks.toList(),
-          currentOffset = currentIndex.coerceIn(0, total - 1),
+          items = available,
+          currentOffset = cur,
           useNativeLoopAll = (repeatMode == RepeatModePref.ALL),
         )
       }
 
-      val cur = currentIndex.coerceIn(0, total - 1)
       val window = ArrayList<TrackEntity>(WINDOW_PREV_COUNT + 1 + WINDOW_NEXT_COUNT)
 
       val prevIndices =
@@ -169,19 +253,19 @@ class PlaybackQueueCoordinator {
           ((cur - WINDOW_PREV_COUNT).coerceAtLeast(0) until cur).toList()
         }
 
-      prevIndices.forEach { window.add(tracks[it]) }
+      prevIndices.forEach { window.add(available[it]) }
       val currentOffset = window.size
-      window.add(tracks[cur])
+      window.add(available[cur])
 
       val nextCount = min(WINDOW_NEXT_COUNT, total - 1 - prevIndices.size)
       if (repeatMode == RepeatModePref.ALL) {
         for (offset in 1..nextCount) {
-          window.add(tracks[(cur + offset) % total])
+          window.add(available[(cur + offset) % total])
         }
       } else {
         val end = min(total - 1, cur + nextCount)
         for (idx in (cur + 1)..end) {
-          window.add(tracks[idx])
+          window.add(available[idx])
         }
       }
 
@@ -195,22 +279,24 @@ class PlaybackQueueCoordinator {
 
   fun getSmallQueueSlices(anchorTrackId: Long): Pair<List<TrackEntity>, List<TrackEntity>>? {
     synchronized(lock) {
-      if (tracks.size > FULL_TIMELINE_THRESHOLD) return null
-      val idx = tracks.indexOfFirst { it.id == anchorTrackId }
+      val available = tracks.filter { it.availabilityKey !in unavailableKeys }
+      if (available.size > FULL_TIMELINE_THRESHOLD) return null
+      val idx = available.indexOfFirst { it.id == anchorTrackId }
       if (idx < 0) return null
-      return tracks.subList(0, idx).toList() to tracks.subList(idx + 1, tracks.size).toList()
+      return available.subList(0, idx).toList() to available.subList(idx + 1, available.size).toList()
     }
   }
 
   fun nextAfterTrackId(lastTrackId: Long?): TrackEntity? {
     synchronized(lock) {
-      val total = tracks.size
+      val available = tracks.filter { it.availabilityKey !in unavailableKeys }
+      val total = available.size
       if (total <= FULL_TIMELINE_THRESHOLD || lastTrackId == null) return null
-      val idx = tracks.indexOfFirst { it.id == lastTrackId }
+      val idx = available.indexOfFirst { it.id == lastTrackId }
       if (idx < 0) return null
       return when {
-        idx + 1 < total -> tracks[idx + 1]
-        repeatMode == RepeatModePref.ALL -> tracks[0]
+        idx + 1 < total -> available[idx + 1]
+        repeatMode == RepeatModePref.ALL -> available[0]
         else -> null
       }
     }
@@ -218,24 +304,39 @@ class PlaybackQueueCoordinator {
 
   fun previousBeforeTrackId(firstTrackId: Long?): TrackEntity? {
     synchronized(lock) {
-      val total = tracks.size
+      val available = tracks.filter { it.availabilityKey !in unavailableKeys }
+      val total = available.size
       if (total <= FULL_TIMELINE_THRESHOLD || firstTrackId == null) return null
-      val idx = tracks.indexOfFirst { it.id == firstTrackId }
+      val idx = available.indexOfFirst { it.id == firstTrackId }
       if (idx < 0) return null
       return when {
-        idx - 1 >= 0 -> tracks[idx - 1]
-        repeatMode == RepeatModePref.ALL -> tracks[total - 1]
+        idx - 1 >= 0 -> available[idx - 1]
+        repeatMode == RepeatModePref.ALL -> available[total - 1]
         else -> null
       }
     }
+  }
+
+  private fun findNearestAvailableFromLocked(startIdx: Int): Int? {
+    if (tracks.isEmpty()) return null
+    for (offset in tracks.indices) {
+      val idx = (startIdx + offset) % tracks.size
+      if (tracks[idx].availabilityKey !in unavailableKeys) {
+        return idx
+      }
+    }
+    return null
   }
 }
 
 /**
  * Builds a compact [MediaItem] without embedding raw bitmap byte arrays so Binder IPC
  * transactions stay tiny (< 1 KB) and never cause [android.os.TransactionTooLargeException].
+ *
+ * Also appends `?fallback=<host>` to SMB URIs when a ZeroConfig fallback hostname exists,
+ * and allows dynamic USB/local URI re-resolution via [uriResolver].
  */
-fun TrackEntity.toLightweightMediaItem(): MediaItem {
+fun TrackEntity.toLightweightMediaItem(uriResolver: ((TrackEntity) -> Uri?)? = null): MediaItem {
   val metadataBuilder =
     MediaMetadata.Builder()
       .setTitle(title)
@@ -246,9 +347,27 @@ fun TrackEntity.toLightweightMediaItem(): MediaItem {
     metadataBuilder.setArtworkUri(Uri.fromFile(File(artworkPath)))
   }
 
+  val baseUri: Uri =
+    uriResolver?.invoke(this)
+      ?: run {
+        val parsed = Uri.parse(smbUri)
+        if (parsedSourceType == SourceType.SMB && fallbackHost.isNotBlank() && parsed.getQueryParameter("fallback").isNullOrBlank()) {
+          parsed.buildUpon().appendQueryParameter("fallback", fallbackHost).build()
+        } else {
+          parsed
+        }
+      }
+
+  val finalUri =
+    if (parsedSourceType == SourceType.SMB && fallbackHost.isNotBlank() && baseUri.getQueryParameter("fallback").isNullOrBlank()) {
+      baseUri.buildUpon().appendQueryParameter("fallback", fallbackHost).build()
+    } else {
+      baseUri
+    }
+
   return MediaItem.Builder()
     .setMediaId(id.toString())
-    .setUri(smbUri)
+    .setUri(finalUri)
     .setMediaMetadata(metadataBuilder.build())
     .build()
 }

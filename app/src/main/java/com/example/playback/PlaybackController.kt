@@ -3,14 +3,17 @@ package com.example.playback
 import android.content.ComponentName
 import android.content.Context
 import android.os.Bundle
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.example.data.RepeatModePref
 import com.example.data.TrackEntity
+import java.util.Locale
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import kotlinx.coroutines.CoroutineScope
@@ -25,6 +28,83 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+data class AudioFormatInfo(
+  val trackId: Long? = null,
+  val mimeType: String = "",
+  val codec: String = "",
+  val sampleRateHz: Int = 0,
+  val channelCount: Int = 0,
+  val bitrateBps: Int = 0,
+)
+
+fun formatAudioCodec(fileName: String, formatInfo: AudioFormatInfo? = null): String {
+  val codecName =
+    resolveCodecName(
+      mimeType = formatInfo?.mimeType.orEmpty(),
+      codecs = formatInfo?.codec.orEmpty(),
+      fileName = fileName,
+    )
+  val parts = mutableListOf(codecName)
+  if (formatInfo != null) {
+    if (formatInfo.bitrateBps > 0) {
+      parts.add("${formatInfo.bitrateBps / 1000} kbps")
+    }
+    if (formatInfo.sampleRateHz > 0) {
+      val khz = formatInfo.sampleRateHz / 1000.0
+      val formattedRate =
+        if (formatInfo.sampleRateHz % 1000 == 0) "${formatInfo.sampleRateHz / 1000} kHz"
+        else "%.1f kHz".format(Locale.US, khz)
+      parts.add(formattedRate)
+    }
+    when (formatInfo.channelCount) {
+      1 -> parts.add("Mono")
+      2 -> parts.add("Stereo")
+      6 -> parts.add("5.1")
+      8 -> parts.add("7.1")
+      in 3..32 -> parts.add("${formatInfo.channelCount} ch")
+    }
+  }
+  return parts.joinToString(" • ")
+}
+
+private fun resolveCodecName(mimeType: String, codecs: String, fileName: String): String {
+  val mime = mimeType.lowercase(Locale.ROOT)
+  val codec = codecs.lowercase(Locale.ROOT)
+  val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+  return when {
+    mime == "audio/flac" || codec.contains("flac") -> "FLAC"
+    mime == "audio/alac" || codec.contains("alac") -> "ALAC"
+    mime == "audio/mpeg" || mime == "audio/mp3" || codec.contains("mp3") -> "MP3"
+    mime == "audio/opus" || codec.contains("opus") -> "Opus"
+    mime == "audio/vorbis" || codec.contains("vorbis") -> "Vorbis"
+    mime == "audio/mp4a-latm" || codec.contains("mp4a") -> "AAC"
+    mime == "audio/wav" || mime == "audio/x-wav" -> "WAV"
+    mime == "audio/raw" || mime.startsWith("audio/pcm") -> if (ext == "wav") "WAV (PCM)" else "PCM"
+    mime == "audio/x-ms-wma" || codec.contains("wma") -> "WMA"
+    mime == "audio/ac3" -> "AC-3"
+    mime == "audio/eac3" -> "E-AC-3"
+    mime == "audio/x-ape" -> "APE"
+    mime == "audio/x-wavpack" -> "WavPack"
+    mime == "audio/dsf" || mime == "audio/x-dsf" -> "DSD"
+    ext == "flac" -> "FLAC"
+    ext == "mp3" -> "MP3"
+    ext == "m4a" -> "M4A"
+    ext == "aac" -> "AAC"
+    ext == "ogg" -> "Ogg Vorbis"
+    ext == "opus" -> "Opus"
+    ext == "wav" -> "WAV"
+    ext == "wma" -> "WMA"
+    ext == "alac" -> "ALAC"
+    ext == "aiff" || ext == "aif" -> "AIFF"
+    ext == "ape" -> "APE"
+    ext == "wv" -> "WavPack"
+    ext == "dsf" || ext == "dff" -> "DSD"
+    mime.isNotBlank() -> mime.substringAfter('/').uppercase(Locale.ROOT)
+    ext.isNotBlank() -> ext.uppercase(Locale.ROOT)
+    else -> "Unknown"
+  }
+}
+
 data class PlaybackState(
   val isConnected: Boolean = false,
   val isPlaying: Boolean = false,
@@ -33,6 +113,8 @@ data class PlaybackState(
   val durationMs: Long = 0L,
   val repeatMode: RepeatModePref = RepeatModePref.ALL,
   val errorMessage: String? = null,
+  val waitingForSources: Boolean = false,
+  val audioFormat: AudioFormatInfo? = null,
 )
 
 data class PlaybackProgress(
@@ -61,7 +143,21 @@ class PlaybackController(
   fun connect() {
     if (controller != null || controllerFuture != null) return
     val token = SessionToken(context, ComponentName(context, NtmifyPlaybackService::class.java))
-    val future = MediaController.Builder(context, token).buildAsync()
+    val future =
+      MediaController.Builder(context, token)
+        .setListener(
+          object : MediaController.Listener {
+            override fun onDisconnected(mc: MediaController) {
+              stopPositionPolling()
+              if (controller === mc) {
+                controller = null
+                controllerFuture = null
+              }
+              _state.update { it.copy(isConnected = false, isPlaying = false) }
+            }
+          }
+        )
+        .buildAsync()
     controllerFuture = future
     future.addListener(
       {
@@ -74,11 +170,23 @@ class PlaybackController(
           pendingActions.clear()
           queued.forEach { it.invoke(mc) }
         } catch (e: Exception) {
+          controllerFuture = null
           _state.update { it.copy(errorMessage = e.message) }
         }
       },
       MoreExecutors.directExecutor(),
     )
+  }
+
+  fun reconnectIfNeeded() {
+    val mc = controller
+    if (mc == null || !mc.isConnected) {
+      controller = null
+      controllerFuture = null
+      connect()
+    } else {
+      syncStateFromPlayer(mc)
+    }
   }
 
   private fun withController(block: (MediaController) -> Unit) {
@@ -101,14 +209,23 @@ class PlaybackController(
 
         override fun onPlaybackStateChanged(playbackState: Int) {
           val dur = mc.duration.coerceAtLeast(0L)
+          val audioFmt = if (playbackState == Player.STATE_READY) extractAudioFormat(mc) else null
           _state.update {
             it.copy(
               isBuffering = playbackState == Player.STATE_BUFFERING,
               durationMs = dur,
               errorMessage = if (playbackState == Player.STATE_READY) null else it.errorMessage,
+              audioFormat = audioFmt ?: it.audioFormat,
             )
           }
           _progress.update { it.copy(durationMs = dur) }
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+          val audioFmt = extractAudioFormat(mc, tracks)
+          if (audioFmt != null) {
+            _state.update { it.copy(audioFormat = audioFmt) }
+          }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -116,22 +233,44 @@ class PlaybackController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
-          _state.update {
-            it.copy(
-              isBuffering = false,
-              errorMessage = error.localizedMessage ?: "Playback failed",
-            )
-          }
+          // Do not spam UI error banners; NtmifyPlaybackService handles retry, skipping,
+          // and the single waiting state when all sources become unavailable.
+          _state.update { it.copy(isBuffering = false) }
         }
       }
     )
     if (mc.isPlaying) startPositionPolling(mc)
   }
 
+  private fun extractAudioFormat(
+    mc: MediaController,
+    tracks: Tracks = mc.currentTracks,
+  ): AudioFormatInfo? {
+    val trackId = mc.currentMediaItem?.mediaId?.toLongOrNull() ?: queueCoordinator.getCurrentTrackId()
+    for (group in tracks.groups) {
+      if (group.type != C.TRACK_TYPE_AUDIO) continue
+      for (i in 0 until group.length) {
+        if (group.isTrackSelected(i) || group.isSelected) {
+          val fmt = group.getTrackFormat(i)
+          return AudioFormatInfo(
+            trackId = trackId,
+            mimeType = fmt.sampleMimeType.orEmpty(),
+            codec = fmt.codecs.orEmpty(),
+            sampleRateHz = fmt.sampleRate.coerceAtLeast(0),
+            channelCount = fmt.channelCount.coerceAtLeast(0),
+            bitrateBps = fmt.bitrate.coerceAtLeast(0),
+          )
+        }
+      }
+    }
+    return null
+  }
+
   private fun syncStateFromPlayer(mc: MediaController) {
     val currentId = mc.currentMediaItem?.mediaId?.toLongOrNull() ?: queueCoordinator.getCurrentTrackId()
     val dur = mc.duration.coerceAtLeast(0L)
     val pos = mc.currentPosition.coerceAtLeast(0L)
+    val audioFmt = extractAudioFormat(mc)
     _state.update {
       it.copy(
         isConnected = true,
@@ -140,6 +279,7 @@ class PlaybackController(
         currentTrackId = currentId,
         durationMs = dur,
         repeatMode = queueCoordinator.getRepeatMode(),
+        audioFormat = audioFmt ?: it.audioFormat?.takeIf { fmt -> fmt.trackId == currentId },
       )
     }
     _progress.value = PlaybackProgress(positionMs = pos, durationMs = dur)
@@ -226,10 +366,44 @@ class PlaybackController(
     }
   }
 
+  fun play() {
+    withController { mc ->
+      startPlaybackOnController(mc)
+    }
+  }
+
+  fun pause() {
+    withController { mc ->
+      mc.pause()
+    }
+  }
+
   fun togglePlayPause() {
     withController { mc ->
-      if (mc.isPlaying) mc.pause() else mc.play()
+      if (mc.isPlaying) {
+        mc.pause()
+      } else {
+        startPlaybackOnController(mc)
+      }
     }
+  }
+
+  private fun startPlaybackOnController(mc: MediaController) {
+    if (mc.mediaItemCount == 0 && queueCoordinator.hasAnyAvailableTrack()) {
+      mc.sendCustomCommand(
+        SessionCommand(PlaybackCommands.ACTION_RESUME_AFTER_RECOVERY, Bundle.EMPTY),
+        Bundle.EMPTY,
+      )
+      return
+    }
+    if (mc.playbackState == Player.STATE_ENDED) {
+      mc.seekTo(0L)
+    }
+    if (mc.playbackState == Player.STATE_IDLE && mc.mediaItemCount > 0) {
+      mc.prepare()
+    }
+    mc.playWhenReady = true
+    mc.play()
   }
 
   fun skipNext() {
@@ -266,6 +440,16 @@ class PlaybackController(
     }
   }
 
+  fun seekBy(deltaMs: Long) {
+    withController { mc ->
+      val duration = mc.duration.takeIf { it > 0L } ?: _progress.value.durationMs
+      val rawTarget = (mc.currentPosition.coerceAtLeast(0L) + deltaMs).coerceAtLeast(0L)
+      val target = if (duration > 0L) rawTarget.coerceAtMost(duration) else rawTarget
+      mc.seekTo(target)
+      _progress.update { it.copy(positionMs = target, durationMs = duration.coerceAtLeast(it.durationMs)) }
+    }
+  }
+
   fun setRepeatMode(mode: RepeatModePref) {
     queueCoordinator.setRepeatMode(mode)
     _state.update { it.copy(repeatMode = mode) }
@@ -296,6 +480,26 @@ class PlaybackController(
       mc.sendCustomCommand(
         SessionCommand(PlaybackCommands.ACTION_INSERT_TRACK, Bundle.EMPTY),
         args,
+      )
+    }
+  }
+
+  fun resumeAfterRecovery() {
+    _state.update { it.copy(waitingForSources = false, errorMessage = null) }
+    withController { mc ->
+      mc.sendCustomCommand(
+        SessionCommand(PlaybackCommands.ACTION_RESUME_AFTER_RECOVERY, Bundle.EMPTY),
+        Bundle.EMPTY,
+      )
+    }
+  }
+
+  fun stopForAllUnavailable() {
+    _state.update { it.copy(isPlaying = false, isBuffering = false, waitingForSources = true, errorMessage = null) }
+    withController { mc ->
+      mc.sendCustomCommand(
+        SessionCommand(PlaybackCommands.ACTION_STOP_ALL_UNAVAILABLE, Bundle.EMPTY),
+        Bundle.EMPTY,
       )
     }
   }

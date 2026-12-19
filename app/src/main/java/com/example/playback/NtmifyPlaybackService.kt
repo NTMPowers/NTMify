@@ -25,6 +25,7 @@ import androidx.media3.session.SessionResult
 import com.example.MainActivity
 import com.example.NtmifyApplication
 import com.example.data.RepeatModePref
+import com.example.source.SourceConfig
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 
@@ -33,14 +34,17 @@ class NtmifyPlaybackService : MediaSessionService() {
   private var mediaSession: MediaSession? = null
   private var wifiLock: WifiManager.WifiLock? = null
   private val mainHandler = Handler(Looper.getMainLooper())
-  private var consecutiveErrors = 0
+  private var activeTrackRetryCount = 0
+  private var lastFailedTrackId: Long? = null
   private var isMutatingWindow = false
+  private var waitingForRecovery = false
 
   @OptIn(UnstableApi::class)
   override fun onCreate() {
     super.onCreate()
     val app = application as NtmifyApplication
     val coordinator = app.queueCoordinator
+    val monitor = app.sourceAvailabilityMonitor
     val dataSourceFactory = SchemeAwareSmbDataSourceFactory(this, app.smbRepository)
 
     val audioAttributes =
@@ -87,13 +91,21 @@ class NtmifyPlaybackService : MediaSessionService() {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
           updateWifiLock(isPlaying)
           if (isPlaying) {
-            consecutiveErrors = 0
+            activeTrackRetryCount = 0
+            lastFailedTrackId = null
+            waitingForRecovery = false
+            // Mark current track's source healthy again
+            coordinator.getCurrentTrack()?.let { track ->
+              monitor.markSourceAvailable(track.availabilityKey)
+            }
           }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
           if (playbackState == Player.STATE_READY) {
-            consecutiveErrors = 0
+            activeTrackRetryCount = 0
+            lastFailedTrackId = null
+            waitingForRecovery = false
           }
         }
 
@@ -102,15 +114,21 @@ class NtmifyPlaybackService : MediaSessionService() {
           try {
             val mediaId = mediaItem?.mediaId?.toLongOrNull()
             coordinator.onTrackTransition(mediaId)
+            activeTrackRetryCount = 0
             maintainRollingWindow(player, coordinator)
           } catch (_: Throwable) {
           }
         }
 
         override fun onPlayerError(error: PlaybackException) {
-          consecutiveErrors++
-          // First error may be an idle NAS socket timeout -> retry current track once before skipping
-          if (consecutiveErrors == 1) {
+          mainHandler.removeCallbacksAndMessages(null)
+          val failedId = player.currentMediaItem?.mediaId?.toLongOrNull() ?: coordinator.getCurrentTrackId()
+          val failedTrack = coordinator.getTrackById(failedId)
+
+          // First transient failure on this track: attempt one quick graceful recovery
+          if (failedId != null && (failedId != lastFailedTrackId || activeTrackRetryCount < 1)) {
+            lastFailedTrackId = failedId
+            activeTrackRetryCount++
             mainHandler.postDelayed(
               {
                 try {
@@ -121,22 +139,42 @@ class NtmifyPlaybackService : MediaSessionService() {
                 } catch (_: Throwable) {
                 }
               },
-              250L,
+              SourceConfig.ACTIVE_TRACK_RETRY_DELAY_MS,
             )
-          } else if (consecutiveErrors in 2..4 && player.hasNextMediaItem()) {
+            return
+          }
+
+          // Recovery failed: mark this source unavailable so we skip all tracks from it
+          // during this playback sequence instead of retrying each one repeatedly.
+          activeTrackRetryCount = 0
+          lastFailedTrackId = null
+          if (failedTrack != null) {
+            monitor.markSourceUnavailable(failedTrack.availabilityKey, failedTrack.parsedSourceType)
+            coordinator.setUnavailableSourceKeys(monitor.unavailableKeys.value)
+          }
+
+          // Advance to next available track; if none remain, stop cleanly and wait for recovery
+          val nextAvailable = coordinator.advanceToNextAvailable(afterTrackId = failedId)
+          if (nextAvailable != null && coordinator.hasAnyAvailableTrack()) {
+            waitingForRecovery = false
             mainHandler.postDelayed(
               {
                 try {
-                  if (player.playbackState == Player.STATE_IDLE && player.hasNextMediaItem()) {
-                    player.seekToNextMediaItem()
-                    player.prepare()
-                    player.playWhenReady = true
-                  }
+                  applyFreshWindow(player, coordinator, playWhenReady = true)
                 } catch (_: Throwable) {
                 }
               },
-              350L,
+              SourceConfig.SKIP_TO_NEXT_DELAY_MS,
             )
+          } else {
+            waitingForRecovery = true
+            isMutatingWindow = true
+            try {
+              player.stop()
+              player.clearMediaItems()
+            } finally {
+              isMutatingWindow = false
+            }
           }
         }
       }
@@ -196,8 +234,34 @@ class NtmifyPlaybackService : MediaSessionService() {
   ) {
     when (action) {
       PlaybackCommands.ACTION_LOAD_QUEUE -> {
+        waitingForRecovery = false
         val playWhenReady = args.getBoolean(PlaybackCommands.ARG_PLAY_WHEN_READY, true)
         applyFreshWindow(player, coordinator, playWhenReady = playWhenReady)
+      }
+
+      PlaybackCommands.ACTION_RESUME_AFTER_RECOVERY -> {
+        if (waitingForRecovery || player.mediaItemCount == 0 || player.playbackState == Player.STATE_IDLE) {
+          waitingForRecovery = false
+          applyFreshWindow(player, coordinator, playWhenReady = true)
+        } else {
+          maintainRollingWindow(player, coordinator)
+          if (player.playbackState == Player.STATE_ENDED) {
+            player.seekTo(0L)
+          }
+          player.playWhenReady = true
+          player.play()
+        }
+      }
+
+      PlaybackCommands.ACTION_STOP_ALL_UNAVAILABLE -> {
+        waitingForRecovery = true
+        isMutatingWindow = true
+        try {
+          player.stop()
+          player.clearMediaItems()
+        } finally {
+          isMutatingWindow = false
+        }
       }
 
       PlaybackCommands.ACTION_SYNC_REORDERED -> {
@@ -225,6 +289,7 @@ class NtmifyPlaybackService : MediaSessionService() {
       }
 
       PlaybackCommands.ACTION_PLAY_INDEX -> {
+        waitingForRecovery = false
         val targetTrackId = coordinator.getCurrentTrackId()
         var foundWindowIdx = -1
         if (targetTrackId != null) {
@@ -260,7 +325,7 @@ class NtmifyPlaybackService : MediaSessionService() {
               break
             }
           }
-          if (coordinator.getSize() == 0) {
+          if (coordinator.getAvailableCount() == 0) {
             player.stop()
             player.clearMediaItems()
           } else {
@@ -329,7 +394,7 @@ class NtmifyPlaybackService : MediaSessionService() {
         player.clearMediaItems()
         return
       }
-      val mediaItems = window.items.map { it.toLightweightMediaItem() }
+      val mediaItems = window.items.map { it.toLightweightMediaItem(coordinator::resolveUri) }
       player.setMediaItems(mediaItems, window.currentOffset, 0L)
       player.shuffleModeEnabled = false
       applyEffectiveRepeatMode(player, coordinator)
@@ -345,7 +410,7 @@ class NtmifyPlaybackService : MediaSessionService() {
 
   private fun applyEffectiveRepeatMode(player: ExoPlayer, coordinator: PlaybackQueueCoordinator) {
     val pref = coordinator.getRepeatMode()
-    val total = coordinator.getSize()
+    val total = coordinator.getAvailableCount()
     player.repeatMode =
       when (pref) {
         RepeatModePref.ONE -> Player.REPEAT_MODE_ONE
@@ -370,7 +435,7 @@ class NtmifyPlaybackService : MediaSessionService() {
   }
 
   private fun maintainRollingWindowInternal(player: ExoPlayer, coordinator: PlaybackQueueCoordinator) {
-    val total = coordinator.getSize()
+    val total = coordinator.getAvailableCount()
     if (total == 0 || player.mediaItemCount == 0) {
       return
     }
@@ -389,10 +454,10 @@ class NtmifyPlaybackService : MediaSessionService() {
           player.removeMediaItems(0, curIdx)
         }
         if (before.isNotEmpty()) {
-          player.addMediaItems(0, before.map { it.toLightweightMediaItem() })
+          player.addMediaItems(0, before.map { it.toLightweightMediaItem(coordinator::resolveUri) })
         }
         if (after.isNotEmpty()) {
-          player.addMediaItems(after.map { it.toLightweightMediaItem() })
+          player.addMediaItems(after.map { it.toLightweightMediaItem(coordinator::resolveUri) })
         }
       }
       return
@@ -410,7 +475,7 @@ class NtmifyPlaybackService : MediaSessionService() {
       while (currentIdxNow + toPrepend.size < PlaybackQueueCoordinator.WINDOW_PREV_COUNT) {
         val prev = coordinator.previousBeforeTrackId(firstId) ?: break
         if (prev.id == player.currentMediaItem?.mediaId?.toLongOrNull()) break
-        toPrepend.add(0, prev.toLightweightMediaItem())
+        toPrepend.add(0, prev.toLightweightMediaItem(coordinator::resolveUri))
         firstId = prev.id
       }
       if (toPrepend.isNotEmpty()) {
@@ -428,7 +493,7 @@ class NtmifyPlaybackService : MediaSessionService() {
       for (i in 0 until needed) {
         val next = coordinator.nextAfterTrackId(lastId) ?: break
         if (next.id == activeId) break
-        toAppend.add(next.toLightweightMediaItem())
+        toAppend.add(next.toLightweightMediaItem(coordinator::resolveUri))
         lastId = next.id
       }
       if (toAppend.isNotEmpty()) {

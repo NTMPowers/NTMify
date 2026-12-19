@@ -5,8 +5,11 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import com.example.data.SourceType
 import com.example.data.TrackEntity
 import com.example.lyrics.SmbLyricsExtractor
+import com.example.source.LocalAndUsbRepository
+import com.example.source.SourceConfig
 import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.msfscc.FileAttributes
 import com.hierynomus.mssmb2.SMB2CreateDisposition
@@ -64,9 +67,27 @@ data class FolderScanTarget(
   val shareName: String,
   val relativePath: String,
   val label: String,
+  val sourceType: SourceType = SourceType.SMB,
+  val sourceId: String = "",
+  val fallbackHost: String = "",
+  val isSingleFile: Boolean = false,
 ) {
   val folderKey: String
-    get() = SmbRepository.buildFolderKey(host, port, shareName, relativePath)
+    get() =
+      when (sourceType) {
+        SourceType.SMB -> {
+          val prefix = if (isSingleFile) "file:" else ""
+          prefix + SmbRepository.buildFolderKey(host, port, shareName, relativePath)
+        }
+        SourceType.LOCAL, SourceType.USB -> {
+          val prefix = if (isSingleFile) "file:" else ""
+          prefix + LocalAndUsbRepository.buildLocalOrUsbFolderKey(
+            sourceType,
+            sourceId.ifBlank { host },
+            relativePath,
+          )
+        }
+      }
 }
 
 data class ScanProgress(
@@ -109,15 +130,16 @@ class SmbRepository(private val context: Context) {
   }
 
   private val credentialsByHost = ConcurrentHashMap<String, SmbCredentials>()
+  private val fallbackByHost = ConcurrentHashMap<String, String>()
   private val coverHashCache = ConcurrentHashMap<String, String>()
   private val sharePoolLock = Any()
   private val sharePool = HashMap<ShareKey, PooledShare>()
 
   // soTimeout = 0 prevents SMBJ's PacketReader thread from throwing SocketTimeoutException
-  // after 25s of idle/paused playback; request timeout = 6s ensures dead sockets recover fast.
+  // during idle/paused playback; request/connect timeout comes from central SourceConfig.
   private val smbjConfig: SmbConfig =
     SmbConfig.builder()
-      .withTimeout(6, TimeUnit.SECONDS)
+      .withTimeout(SourceConfig.SMB_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
       .withSoTimeout(0, TimeUnit.MILLISECONDS)
       .build()
 
@@ -136,17 +158,61 @@ class SmbRepository(private val context: Context) {
     invalidateHost(host)
   }
 
-  fun getCredentials(host: String): SmbCredentials = credentialsByHost[host] ?: SmbCredentials()
+  fun registerHostFallback(primaryHost: String, fallbackHost: String) {
+    val p = primaryHost.trim()
+    val f = fallbackHost.trim()
+    if (p.isNotEmpty() && f.isNotEmpty() && !p.equals(f, ignoreCase = true)) {
+      fallbackByHost[p] = f
+      // Share credentials across primary IP and fallback hostname
+      credentialsByHost[p]?.let { credentialsByHost.putIfAbsent(f, it) }
+      credentialsByHost[f]?.let { credentialsByHost.putIfAbsent(p, it) }
+    }
+  }
+
+  fun getFallbackHost(host: String): String = fallbackByHost[host.trim()].orEmpty()
+
+  fun getCredentials(host: String): SmbCredentials {
+    credentialsByHost[host]?.let { return it }
+    val fb = fallbackByHost[host]
+    if (!fb.isNullOrBlank()) credentialsByHost[fb]?.let { return it }
+    return SmbCredentials()
+  }
 
   fun createClient(): SMBClient = SMBClient(smbjConfig)
 
   private fun getOrCreateClient(): SMBClient = sharedClient
 
+  private fun connectWithFallback(
+    client: SMBClient,
+    primaryHost: String,
+    fallbackHost: String,
+    port: Int,
+  ): Pair<Connection, String> {
+    val effectiveFallback = fallbackHost.ifBlank { getFallbackHost(primaryHost) }
+    val targets = ZeroConfigDiscovery.orderConnectionTargets(primaryHost, effectiveFallback)
+    var lastError: Throwable? = null
+    for (target in targets) {
+      try {
+        val conn = client.connect(target, port)
+        return conn to target
+      } catch (t: Throwable) {
+        lastError = t
+      }
+    }
+    throw lastError ?: java.io.IOException("Could not connect to $primaryHost:$port")
+  }
+
   /**
    * Acquires a pooled, authenticated [DiskShare] for rapid track transitions and playback.
    * Re-establishes the connection transparently if the underlying socket has dropped.
    */
-  fun acquireDiskShare(host: String, port: Int = 445, shareName: String): DiskShare {
+  fun acquireDiskShare(
+    host: String,
+    port: Int = 445,
+    shareName: String,
+    fallbackHost: String = "",
+  ): DiskShare {
+    if (fallbackHost.isNotBlank()) registerHostFallback(host, fallbackHost)
     val key = ShareKey(host, port, shareName)
     synchronized(sharePoolLock) {
       val existing = sharePool[key]
@@ -157,9 +223,9 @@ class SmbRepository(private val context: Context) {
       sharePool.remove(key)
 
       val client = getOrCreateClient()
-      val connection = client.connect(host, port)
+      val (connection, connectedHost) = connectWithFallback(client, host, fallbackHost, port)
       try {
-        val session = authenticate(connection, host)
+        val session = authenticate(connection, host.ifBlank { connectedHost })
         val share =
           session.connectShare(shareName) as? DiskShare
             ?: run {
@@ -210,12 +276,18 @@ class SmbRepository(private val context: Context) {
     }
   }
 
-  suspend fun listShares(host: String, port: Int = 445): Result<List<String>> =
+  suspend fun listShares(
+    host: String,
+    port: Int = 445,
+    fallbackHost: String = "",
+  ): Result<List<String>> =
     withContext(Dispatchers.IO) {
       try {
+        if (fallbackHost.isNotBlank()) registerHostFallback(host, fallbackHost)
         createClient().use { client ->
-          client.connect(host, port).use { connection ->
-            authenticate(connection, host).use { session ->
+          val (connection, connectedHost) = connectWithFallback(client, host, fallbackHost, port)
+          connection.use { conn ->
+            authenticate(conn, host.ifBlank { connectedHost }).use { session ->
               val transport = SMBTransportFactories.SRVSVC.getTransport(session)
               val serverService = ServerService(transport)
               val shares =
@@ -244,11 +316,12 @@ class SmbRepository(private val context: Context) {
     port: Int = 445,
     shareName: String,
     relativePath: String,
+    fallbackHost: String = "",
   ): Result<List<SmbDirectoryItem>> =
     withContext(Dispatchers.IO) {
       try {
         val items =
-          withPooledShareRetry(host, port, shareName) { diskShare ->
+          withPooledShareRetry(host, port, shareName, fallbackHost) { diskShare ->
             val normalizedPath = normalizeSmbPath(relativePath)
             diskShare.list(normalizedPath)
               .asSequence()
@@ -286,13 +359,14 @@ class SmbRepository(private val context: Context) {
     host: String,
     port: Int,
     shareName: String,
+    fallbackHost: String = "",
     block: (DiskShare) -> T,
   ): T {
     return try {
-      block(acquireDiskShare(host, port, shareName))
+      block(acquireDiskShare(host, port, shareName, fallbackHost))
     } catch (_: Exception) {
       invalidateShare(host, port, shareName)
-      block(acquireDiskShare(host, port, shareName))
+      block(acquireDiskShare(host, port, shareName, fallbackHost))
     }
   }
 
@@ -330,11 +404,15 @@ class SmbRepository(private val context: Context) {
         val completedTracks = AtomicInteger(0)
 
         createClient().use { client ->
-          val byHostPort = targets.groupBy { it.host to it.port }
+          val smbTargets = targets.filter { it.sourceType == SourceType.SMB }
+          val byHostPort = smbTargets.groupBy { it.host to it.port }
           for ((hostPort, hostTargets) in byHostPort) {
             val (host, port) = hostPort
-            client.connect(host, port).use { connection ->
-              authenticate(connection, host).use { session ->
+            val fallbackHost = hostTargets.firstNotNullOfOrNull { it.fallbackHost.takeIf { h -> h.isNotBlank() } }.orEmpty()
+            if (fallbackHost.isNotBlank()) registerHostFallback(host, fallbackHost)
+            val (conn, connectedHost) = connectWithFallback(client, host, fallbackHost, port)
+            conn.use { connection ->
+              authenticate(connection, host.ifBlank { connectedHost }).use { session ->
                 val byShare = hostTargets.groupBy { it.shareName }
                 for ((shareName, shareTargets) in byShare) {
                   val share =
@@ -343,6 +421,44 @@ class SmbRepository(private val context: Context) {
                   share.use { diskShare ->
                     for (target in shareTargets) {
                       val folderKey = target.folderKey
+                      if (target.isSingleFile) {
+                        val normFile = normalizeSmbPath(target.relativePath)
+                        val info =
+                          try {
+                            diskShare.getFileInformation(normFile).standardInformation
+                          } catch (_: Exception) {
+                            continue
+                          }
+                        val parentDir = normFile.substringBeforeLast('\\', "")
+                        val stem = normFile.substringAfterLast('\\').substringBeforeLast('.')
+                        val sidecarCandidate =
+                          if (parentDir.isEmpty()) "$stem.lrc" else "$parentDir\\$stem.lrc"
+                        val candidate =
+                          extractTrackCandidate(
+                            diskShare = diskShare,
+                            host = host,
+                            port = port,
+                            shareName = shareName,
+                            filePath = normFile,
+                            sizeBytes = info.endOfFile,
+                            folderFallbackArt = null,
+                            sidecarLrcPath = sidecarCandidate,
+                            sourceFolderKey = folderKey,
+                            fallbackHost = target.fallbackHost,
+                            isSingleFile = true,
+                          )
+                        candidates.add(candidate)
+                        val totalNow = completedTracks.incrementAndGet()
+                        onProgress(
+                          ScanProgress(
+                            foldersVisited = foldersVisited,
+                            audioFilesFound = totalNow,
+                            currentFolder = candidate.fileName,
+                          )
+                        )
+                        continue
+                      }
+
                       val queue = ArrayDeque<String>()
                       queue.add(normalizeSmbPath(target.relativePath))
 
@@ -423,6 +539,8 @@ class SmbRepository(private val context: Context) {
                                           folderFallbackArt = cachedFolderArtPath,
                                           sidecarLrcPath = sidecarLrc,
                                           sourceFolderKey = folderKey,
+                                          fallbackHost = target.fallbackHost,
+                                          isSingleFile = false,
                                         )
                                       val totalNow = completedTracks.incrementAndGet()
                                       if (totalNow % 8 == 0) {
@@ -477,6 +595,8 @@ class SmbRepository(private val context: Context) {
     folderFallbackArt: String?,
     sidecarLrcPath: String?,
     sourceFolderKey: String,
+    fallbackHost: String = "",
+    isSingleFile: Boolean = false,
   ): ScannedTrackCandidate {
     val fileName = filePath.substringAfterLast('\\')
     val parentFolder = filePath.substringBeforeLast('\\', "").substringAfterLast('\\')
@@ -565,6 +685,10 @@ class SmbRepository(private val context: Context) {
       artworkPath = embeddedArtPath ?: folderFallbackArt,
       sourceFolderKey = sourceFolderKey,
       lyricsPath = savedLyricsPath,
+      sourceType = SourceType.SMB,
+      sourceId = "$host:$port".lowercase(Locale.ROOT),
+      fallbackHost = fallbackHost,
+      isSingleFile = isSingleFile,
     )
   }
 
@@ -574,6 +698,7 @@ class SmbRepository(private val context: Context) {
    */
   suspend fun fetchLyricsForTrack(track: TrackEntity): String? =
     withContext(Dispatchers.IO) {
+      if (track.parsedSourceType != SourceType.SMB) return@withContext null
       val cacheKey = "track:${track.host}/${track.shareName}/${track.relativePath}"
       val existingFile = File(lyricsDir, "${sha256(cacheKey)}.lrc")
       if (existingFile.exists() && existingFile.length() > 0L) {
@@ -581,7 +706,7 @@ class SmbRepository(private val context: Context) {
       }
 
       try {
-        withPooledShareRetry(track.host, track.port, track.shareName) { diskShare ->
+        withPooledShareRetry(track.host, track.port, track.shareName, track.fallbackHost) { diskShare ->
           // 1. Check sidecar .lrc file next to the audio file
           val dotIdx = track.relativePath.lastIndexOf('.')
           if (dotIdx > 0) {

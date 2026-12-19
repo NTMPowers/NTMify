@@ -30,6 +30,7 @@ class SmbDataSource(private val smbRepository: SmbRepository) : BaseDataSource(/
 
   private var uri: Uri? = null
   private var currentHost: String? = null
+  private var currentFallbackHost: String = ""
   private var currentPort: Int = 445
   private var currentShareName: String? = null
   private var currentRelativePath: String? = null
@@ -57,8 +58,10 @@ class SmbDataSource(private val smbRepository: SmbRepository) : BaseDataSource(/
     }
     val shareName = segments.first()
     val relativePath = segments.drop(1).joinToString("\\")
+    val fallbackHost = parsedUri.getQueryParameter("fallback").orEmpty()
 
     currentHost = host
+    currentFallbackHost = fallbackHost
     currentPort = port
     currentShareName = shareName
     currentRelativePath = relativePath
@@ -68,7 +71,7 @@ class SmbDataSource(private val smbRepository: SmbRepository) : BaseDataSource(/
     transferInitializing(dataSpec)
 
     try {
-      val file = openRemoteFileWithReconnect(host, port, shareName, relativePath)
+      val file = openRemoteFileWithReconnect(host, fallbackHost, port, shareName, relativePath)
       smbFile = file
 
       val totalSize = file.fileInformation.standardInformation.endOfFile
@@ -99,12 +102,13 @@ class SmbDataSource(private val smbRepository: SmbRepository) : BaseDataSource(/
 
   private fun openRemoteFileWithReconnect(
     host: String,
+    fallbackHost: String,
     port: Int,
     shareName: String,
     relativePath: String,
   ): File {
     return try {
-      val share = smbRepository.acquireDiskShare(host, port, shareName)
+      val share = smbRepository.acquireDiskShare(host, port, shareName, fallbackHost)
       share.openFile(
         relativePath,
         EnumSet.of(AccessMask.GENERIC_READ),
@@ -115,7 +119,7 @@ class SmbDataSource(private val smbRepository: SmbRepository) : BaseDataSource(/
       )
     } catch (_: Throwable) {
       smbRepository.invalidateShare(host, port, shareName)
-      val share = smbRepository.acquireDiskShare(host, port, shareName)
+      val share = smbRepository.acquireDiskShare(host, port, shareName, fallbackHost)
       share.openFile(
         relativePath,
         EnumSet.of(AccessMask.GENERIC_READ),
@@ -210,7 +214,7 @@ class SmbDataSource(private val smbRepository: SmbRepository) : BaseDataSource(/
         cacheStart = -1L
         cacheValidBytes = 0
         smbRepository.invalidateShare(host, currentPort, share)
-        file = openRemoteFileWithReconnect(host, currentPort, share, path)
+        file = openRemoteFileWithReconnect(host, currentFallbackHost, currentPort, share, path)
         smbFile = file
       }
     }
