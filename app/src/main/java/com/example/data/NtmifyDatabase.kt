@@ -29,6 +29,30 @@ interface PlaylistDao {
   )
   fun observePlaylists(): Flow<List<PlaylistSummary>>
 
+  @Query(
+    """
+    SELECT p.id, p.name, p.sourceLabel, p.isRandomMode, p.createdAt,
+           COUNT(t.id) AS trackCount
+    FROM playlists p
+    LEFT JOIN tracks t ON p.id = t.playlistId
+    GROUP BY p.id
+    ORDER BY p.createdAt DESC
+    """
+  )
+  suspend fun getPlaylistsOnce(): List<PlaylistSummary>
+
+  @Query(
+    """
+    SELECT * FROM tracks
+    WHERE title LIKE '%' || :query || '%'
+       OR artist LIKE '%' || :query || '%'
+       OR album LIKE '%' || :query || '%'
+    ORDER BY title COLLATE NOCASE ASC
+    LIMIT 100
+    """
+  )
+  suspend fun searchTracks(query: String): List<TrackEntity>
+
   @Query("SELECT * FROM playlists WHERE id = :playlistId")
   fun observePlaylist(playlistId: Long): Flow<PlaylistEntity?>
 

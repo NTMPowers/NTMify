@@ -87,68 +87,106 @@ fun PlaylistsPane(
     }
   }
 
-  Column(modifier = modifier.fillMaxSize().padding(24.dp)) {
-    Row(
-      modifier = Modifier.fillMaxWidth().padding(bottom = 20.dp),
-      horizontalArrangement = Arrangement.SpaceBetween,
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      Column(modifier = Modifier.weight(1f)) {
-        Text(
-          text = "Playlists",
-          style = MaterialTheme.typography.headlineMedium,
-        )
-        Text(
-          text = "${playlists.size} saved ${if (playlists.size == 1) "playlist" else "playlists"}",
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-      }
-      Button(
-        onClick = { showCreateDialog = true },
-        modifier =
-          Modifier.heightIn(min = 48.dp)
-            .focusRequester(newPlaylistFocusRequester)
-            .onPreviewKeyEvent { ev ->
-              if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionDown && playlists.isNotEmpty()) {
-                runCatching { firstPlaylistFocusRequester.requestFocus() }.isSuccess
-              } else false
-            }
-            .tvFocusRing(RoundedCornerShape(24.dp))
-            .testTag("new_playlist_button"),
-      ) {
-        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(8.dp))
-        Text("New playlist")
-      }
-    }
-
-    if (playlists.isEmpty()) {
-      Column(
-        modifier = Modifier.fillMaxSize(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-      ) {
-        Text(
-          text = "No playlists created yet",
-          style = MaterialTheme.typography.titleLarge,
-        )
-        Text(
-          text = "Open Files to add music from this device, USB drives, or network file shares.",
-          style = MaterialTheme.typography.bodyLarge,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          modifier = Modifier.padding(top = 6.dp, bottom = 16.dp),
-        )
-        Button(
-          onClick = onBrowseNasClick,
-          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
+  BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+    val paneMaxWidth = maxWidth
+    val isCompact = paneMaxWidth < 600.dp
+    val screenPadding = if (isCompact) 16.dp else 24.dp
+    Column(modifier = Modifier.fillMaxSize().padding(screenPadding)) {
+      if (paneMaxWidth < 380.dp) {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-          Text("Browse files")
+          Column {
+            Text(text = "Playlists", style = MaterialTheme.typography.headlineSmall)
+            Text(
+              text = "${playlists.size} saved ${if (playlists.size == 1) "playlist" else "playlists"}",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Button(
+            onClick = { showCreateDialog = true },
+            modifier =
+              Modifier.heightIn(min = 48.dp)
+                .focusRequester(newPlaylistFocusRequester)
+                .onPreviewKeyEvent { ev ->
+                  if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionDown && playlists.isNotEmpty()) {
+                    runCatching { firstPlaylistFocusRequester.requestFocus() }.isSuccess
+                  } else false
+                }
+                .tvFocusRing(RoundedCornerShape(24.dp))
+                .testTag("new_playlist_button"),
+          ) {
+            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("New playlist", maxLines = 1)
+          }
+        }
+      } else {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(bottom = if (isCompact) 16.dp else 20.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(
+              text = "Playlists",
+              style = if (isCompact) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineMedium,
+            )
+            Text(
+              text = "${playlists.size} saved ${if (playlists.size == 1) "playlist" else "playlists"}",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Button(
+            onClick = { showCreateDialog = true },
+            modifier =
+              Modifier.heightIn(min = 48.dp)
+                .focusRequester(newPlaylistFocusRequester)
+                .onPreviewKeyEvent { ev ->
+                  if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionDown && playlists.isNotEmpty()) {
+                    runCatching { firstPlaylistFocusRequester.requestFocus() }.isSuccess
+                  } else false
+                }
+                .tvFocusRing(RoundedCornerShape(24.dp))
+                .testTag("new_playlist_button"),
+          ) {
+            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("New playlist", maxLines = 1)
+          }
         }
       }
-    } else {
-      BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val columns = if (maxWidth >= 700.dp) 2 else 1
+
+      if (playlists.isEmpty()) {
+        Column(
+          modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.Center,
+        ) {
+          Text(
+            text = "No playlists created yet",
+            style = MaterialTheme.typography.titleLarge,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+          )
+          Text(
+            text = "Open Files to add music from this device, USB drives, or network file shares.",
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            modifier = Modifier.padding(top = 6.dp, bottom = 16.dp),
+          )
+          Button(
+            onClick = onBrowseNasClick,
+            modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
+          ) {
+            Text("Browse files")
+          }
+        }
+      } else {
+        val columns = if (paneMaxWidth >= 700.dp) 2 else 1
         LazyVerticalGrid(
           columns = GridCells.Fixed(columns),
           contentPadding = PaddingValues(bottom = 24.dp),

@@ -8,6 +8,7 @@
     <string name="action_sequential">In order</string>
     <string name="action_keep_screen_on">Keep screen on</string>
     <string name="action_remove_song">Remove from playlist</string>
+    <string name="action_switch_playlist">Switch playlist</string>
     <string name="action_undo">Undo</string>
     <string name="action_scan_folder">Create playlist</string>
     <string name="action_add_to_playlist">Add to playlist</string>

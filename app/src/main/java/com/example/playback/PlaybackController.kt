@@ -108,6 +108,8 @@ private fun resolveCodecName(mimeType: String, codecs: String, fileName: String)
 data class PlaybackState(
   val isConnected: Boolean = false,
   val isPlaying: Boolean = false,
+  val playWhenReady: Boolean = false,
+  val playbackEnded: Boolean = false,
   val isBuffering: Boolean = false,
   val currentTrackId: Long? = null,
   val durationMs: Long = 0L,
@@ -115,7 +117,14 @@ data class PlaybackState(
   val errorMessage: String? = null,
   val waitingForSources: Boolean = false,
   val audioFormat: AudioFormatInfo? = null,
-)
+) {
+  /**
+   * True whenever playback is intended to run (stays true across track transitions, scans,
+   * and buffering; only flips false when actually paused, stopped, ended, or all sources are unavailable).
+   */
+  val showPauseControl: Boolean
+    get() = playWhenReady && !waitingForSources && !playbackEnded && currentTrackId != null
+}
 
 data class PlaybackProgress(
   val positionMs: Long = 0L,
@@ -153,7 +162,7 @@ class PlaybackController(
                 controller = null
                 controllerFuture = null
               }
-              _state.update { it.copy(isConnected = false, isPlaying = false) }
+              _state.update { it.copy(isConnected = false, isPlaying = false, playWhenReady = false) }
             }
           }
         )
@@ -203,8 +212,17 @@ class PlaybackController(
     mc.addListener(
       object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-          _state.update { it.copy(isPlaying = isPlaying) }
+          _state.update { it.copy(isPlaying = isPlaying, playWhenReady = mc.playWhenReady) }
           if (isPlaying) startPositionPolling(mc) else stopPositionPolling()
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+          _state.update {
+            it.copy(
+              playWhenReady = playWhenReady,
+              playbackEnded = if (playWhenReady) false else it.playbackEnded,
+            )
+          }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -213,6 +231,8 @@ class PlaybackController(
           _state.update {
             it.copy(
               isBuffering = playbackState == Player.STATE_BUFFERING,
+              playbackEnded = playbackState == Player.STATE_ENDED,
+              playWhenReady = mc.playWhenReady,
               durationMs = dur,
               errorMessage = if (playbackState == Player.STATE_READY) null else it.errorMessage,
               audioFormat = audioFmt ?: it.audioFormat,
@@ -275,6 +295,8 @@ class PlaybackController(
       it.copy(
         isConnected = true,
         isPlaying = mc.isPlaying,
+        playWhenReady = mc.playWhenReady,
+        playbackEnded = mc.playbackState == Player.STATE_ENDED,
         isBuffering = mc.playbackState == Player.STATE_BUFFERING,
         currentTrackId = currentId,
         durationMs = dur,
@@ -312,6 +334,8 @@ class PlaybackController(
       it.copy(
         currentTrackId = activeTrack?.id,
         durationMs = activeTrack?.durationMs ?: 0L,
+        playWhenReady = if (activeTrack != null) playWhenReady else false,
+        playbackEnded = false,
         errorMessage = null,
       )
     }
@@ -355,6 +379,8 @@ class PlaybackController(
       it.copy(
         currentTrackId = chosen?.id,
         durationMs = chosen?.durationMs ?: 0L,
+        playWhenReady = chosen != null,
+        playbackEnded = false,
         errorMessage = null,
       )
     }
@@ -367,12 +393,14 @@ class PlaybackController(
   }
 
   fun play() {
+    _state.update { it.copy(playWhenReady = true, playbackEnded = false) }
     withController { mc ->
       startPlaybackOnController(mc)
     }
   }
 
   fun pause() {
+    _state.update { it.copy(playWhenReady = false) }
     withController { mc ->
       mc.pause()
     }
@@ -380,9 +408,14 @@ class PlaybackController(
 
   fun togglePlayPause() {
     withController { mc ->
-      if (mc.isPlaying) {
+      val shouldPause =
+        mc.isPlaying ||
+          (mc.playWhenReady && mc.playbackState != Player.STATE_ENDED && !_state.value.waitingForSources)
+      if (shouldPause) {
+        _state.update { it.copy(playWhenReady = false) }
         mc.pause()
       } else {
+        _state.update { it.copy(playWhenReady = true, playbackEnded = false) }
         startPlaybackOnController(mc)
       }
     }
@@ -408,27 +441,19 @@ class PlaybackController(
 
   fun skipNext() {
     withController { mc ->
-      if (mc.playbackState == Player.STATE_IDLE && mc.mediaItemCount > 0) {
-        mc.prepare()
-      }
-      if (mc.hasNextMediaItem()) {
-        mc.seekToNextMediaItem()
-      }
+      mc.sendCustomCommand(
+        SessionCommand(PlaybackCommands.ACTION_SKIP_NEXT, Bundle.EMPTY),
+        Bundle.EMPTY,
+      )
     }
   }
 
   fun skipPrevious() {
     withController { mc ->
-      if (mc.playbackState == Player.STATE_IDLE && mc.mediaItemCount > 0) {
-        mc.prepare()
-      }
-      if (mc.currentPosition > 3500L) {
-        mc.seekTo(0L)
-      } else if (mc.hasPreviousMediaItem()) {
-        mc.seekToPreviousMediaItem()
-      } else {
-        mc.seekTo(0L)
-      }
+      mc.sendCustomCommand(
+        SessionCommand(PlaybackCommands.ACTION_SKIP_PREVIOUS, Bundle.EMPTY),
+        Bundle.EMPTY,
+      )
     }
   }
 
@@ -495,7 +520,15 @@ class PlaybackController(
   }
 
   fun stopForAllUnavailable() {
-    _state.update { it.copy(isPlaying = false, isBuffering = false, waitingForSources = true, errorMessage = null) }
+    _state.update {
+      it.copy(
+        isPlaying = false,
+        playWhenReady = false,
+        isBuffering = false,
+        waitingForSources = true,
+        errorMessage = null,
+      )
+    }
     withController { mc ->
       mc.sendCustomCommand(
         SessionCommand(PlaybackCommands.ACTION_STOP_ALL_UNAVAILABLE, Bundle.EMPTY),

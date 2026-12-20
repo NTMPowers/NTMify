@@ -338,4 +338,43 @@ class ExampleUnitTest {
     assertEquals(2, parsed.lines.size)
     assertEquals(-1, parsed.activeLineIndexAt(10_000L))
   }
+
+  @Test
+  fun playbackState_showPauseControl_staysStableAcrossBufferingAndTrackChanges() {
+    val buffering =
+      com.example.playback.PlaybackState(
+        isConnected = true,
+        isPlaying = false,
+        playWhenReady = true,
+        isBuffering = true,
+        playbackEnded = false,
+        waitingForSources = false,
+        currentTrackId = 42L,
+      )
+    assertTrue(buffering.showPauseControl)
+
+    assertFalse(buffering.copy(playWhenReady = false).showPauseControl)
+    assertFalse(buffering.copy(waitingForSources = true).showPauseControl)
+    assertFalse(buffering.copy(playbackEnded = true).showPauseControl)
+    assertFalse(buffering.copy(currentTrackId = null).showPauseControl)
+  }
+
+  @Test
+  fun autoLibraryIds_roundTripsAndPaginatesCleanly() {
+    val playlistId = com.example.playback.AutoLibraryIds.playlistNode(7L)
+    assertEquals(7L, com.example.playback.AutoLibraryIds.parsePlaylistNode(playlistId))
+    assertNull(com.example.playback.AutoLibraryIds.parsePlayPlaylistAction(playlistId))
+
+    val shuffleId = com.example.playback.AutoLibraryIds.playPlaylistAction(7L)
+    assertEquals(7L, com.example.playback.AutoLibraryIds.parsePlayPlaylistAction(shuffleId))
+
+    val trackId = com.example.playback.AutoLibraryIds.trackNode(7L, 99L)
+    assertEquals(7L to 99L, com.example.playback.AutoLibraryIds.parseTrackNode(trackId))
+    assertNull(com.example.playback.AutoLibraryIds.parseTrackNode("track:bad"))
+
+    val items = (1..10).toList()
+    assertEquals(listOf(1, 2, 3), com.example.playback.AutoLibraryIds.paginate(items, 0, 3))
+    assertEquals(listOf(10), com.example.playback.AutoLibraryIds.paginate(items, 3, 3))
+    assertEquals(emptyList<Int>(), com.example.playback.AutoLibraryIds.paginate(items, 5, 3))
+  }
 }

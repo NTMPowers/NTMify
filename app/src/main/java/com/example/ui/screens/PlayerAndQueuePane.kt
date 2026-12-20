@@ -29,8 +29,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -39,6 +41,8 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
@@ -152,9 +156,13 @@ fun PlayerAndQueuePane(
   }
 
   var showLyrics by remember { mutableStateOf(false) }
+  var playlistExpanded by remember { mutableStateOf(false) }
 
   BackHandler(enabled = showLyrics) {
     showLyrics = false
+  }
+  BackHandler(enabled = playlistExpanded && !showLyrics) {
+    playlistExpanded = false
   }
 
   LaunchedEffect(focusPlayPauseTrigger) {
@@ -205,34 +213,62 @@ fun PlayerAndQueuePane(
       }
     } else {
       Column(modifier = Modifier.fillMaxSize()) {
-        CompactNowPlayingHeader(
-          uiState = uiState,
-          progressFlow = progressFlow,
-          lyricsFlow = lyricsFlow,
-          showLyrics = showLyrics,
-          onToggleLyrics = { showLyrics = !showLyrics },
-          onTogglePlayPause = onTogglePlayPause,
-          onSkipNext = onSkipNext,
-          onSkipPrevious = onSkipPrevious,
-          onSeekTo = onSeekTo,
-          onRemoveCurrentTrack = onRemoveCurrentTrack,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        RandomizedQueueSection(
-          uiState = uiState,
-          onSelectPlaylist = onSelectPlaylist,
-          onPlayTrack = onPlayTrack,
-          onRerandomize = onRerandomize,
-          onRemoveTrack = onRemoveTrack,
-          onSearchQueryChange = onSearchQueryChange,
-          onCommitSearchFilter = onCommitSearchFilter,
-          onClearSearchFilter = onClearSearchFilter,
-          onBrowseNasClick = onBrowseNasClick,
-          focusNowPlayingTrigger = focusNowPlayingTrigger,
-          onRequestFocusNowPlaying = onRequestFocusNowPlaying,
-          modifier = Modifier.weight(1f).fillMaxWidth(),
-        )
+        if (!playlistExpanded) {
+          CompactNowPlayingStage(
+            uiState = uiState,
+            progressFlow = progressFlow,
+            lyricsFlow = lyricsFlow,
+            showLyrics = showLyrics,
+            onToggleLyrics = { showLyrics = !showLyrics },
+            onTogglePlayPause = onTogglePlayPause,
+            onSkipNext = onSkipNext,
+            onSkipPrevious = onSkipPrevious,
+            onSeekTo = onSeekTo,
+            onCycleRepeat = onCycleRepeat,
+            onRemoveCurrentTrack = onRemoveCurrentTrack,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+          )
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+          CollapsedPlaylistBar(
+            uiState = uiState,
+            onExpandClick = { playlistExpanded = true },
+            modifier = Modifier.fillMaxWidth(),
+          )
+        } else {
+          CompactMiniNowPlayingBar(
+            uiState = uiState,
+            progressFlow = progressFlow,
+            showLyrics = showLyrics,
+            onToggleLyrics = {
+              showLyrics = !showLyrics
+              playlistExpanded = false
+            },
+            onTogglePlayPause = onTogglePlayPause,
+            onSkipNext = onSkipNext,
+            onSkipPrevious = onSkipPrevious,
+            onExpandStage = { playlistExpanded = false },
+            modifier = Modifier.fillMaxWidth(),
+          )
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+          RandomizedQueueSection(
+            uiState = uiState,
+            onSelectPlaylist = onSelectPlaylist,
+            onPlayTrack = { track ->
+              onPlayTrack(track)
+              playlistExpanded = false
+            },
+            onRerandomize = onRerandomize,
+            onRemoveTrack = onRemoveTrack,
+            onSearchQueryChange = onSearchQueryChange,
+            onCommitSearchFilter = onCommitSearchFilter,
+            onClearSearchFilter = onClearSearchFilter,
+            onBrowseNasClick = onBrowseNasClick,
+            focusNowPlayingTrigger = focusNowPlayingTrigger,
+            onRequestFocusNowPlaying = onRequestFocusNowPlaying,
+            onCollapseClick = { playlistExpanded = false },
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+          )
+        }
       }
     }
   }
@@ -512,26 +548,18 @@ private fun NowPlayingStage(
                 .tvFocusRing(CircleShape, strokeWidth = 1.5.dp)
                 .testTag("play_pause_button"),
           ) {
-            if (playback.isBuffering) {
-              CircularProgressIndicator(
-                color = MaterialTheme.colorScheme.onPrimary,
-                strokeWidth = 2.5.dp,
-                modifier = Modifier.size(28.dp),
+            if (playback.showPauseControl) {
+              Icon(
+                painter = painterResource(R.drawable.ic_pause),
+                contentDescription = "Pause",
+                modifier = Modifier.size(40.dp),
               )
             } else {
-              if (playback.isPlaying) {
-                Icon(
-                  painter = painterResource(R.drawable.ic_pause),
-                  contentDescription = "Pause",
-                  modifier = Modifier.size(40.dp),
-                )
-              } else {
-                Icon(
-                  imageVector = Icons.Rounded.PlayArrow,
-                  contentDescription = "Play",
-                  modifier = Modifier.size(40.dp),
-                )
-              }
+              Icon(
+                imageVector = Icons.Rounded.PlayArrow,
+                contentDescription = "Play",
+                modifier = Modifier.size(40.dp),
+              )
             }
           }
         }
@@ -709,7 +737,9 @@ private fun TrackInfoCard(
   ) {
     Column(
       verticalArrangement = Arrangement.spacedBy(6.dp),
-      modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+      modifier =
+        Modifier.verticalScroll(rememberScrollState())
+          .padding(horizontal = 20.dp, vertical = 16.dp),
     ) {
       Row(
         modifier = Modifier.fillMaxWidth(),
@@ -767,7 +797,7 @@ private fun InfoRow(label: String, value: String) {
 }
 
 @Composable
-private fun CompactNowPlayingHeader(
+private fun CompactNowPlayingStage(
   uiState: NtmifyUiState,
   progressFlow: StateFlow<PlaybackProgress>,
   lyricsFlow: StateFlow<ParsedLyrics>,
@@ -777,6 +807,7 @@ private fun CompactNowPlayingHeader(
   onSkipNext: () -> Unit,
   onSkipPrevious: () -> Unit,
   onSeekTo: (Long) -> Unit,
+  onCycleRepeat: () -> Unit,
   onRemoveCurrentTrack: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -784,6 +815,10 @@ private fun CompactNowPlayingHeader(
   val playback = uiState.playback
   var showTrackInfo by remember { mutableStateOf(false) }
   val infoCardFocusRequester = remember { FocusRequester() }
+  val currentIdx =
+    remember(track?.id, uiState.filteredQueueTracks) {
+      if (track == null) -1 else uiState.filteredQueueTracks.indexOfFirst { it.id == track.id }
+    }
 
   LaunchedEffect(track?.id) {
     if (track == null) showTrackInfo = false
@@ -794,139 +829,382 @@ private fun CompactNowPlayingHeader(
   }
 
   Column(
-    modifier = modifier.background(MaterialTheme.colorScheme.surface).padding(16.dp),
-    verticalArrangement = Arrangement.spacedBy(8.dp),
+    modifier =
+      modifier
+        .background(MaterialTheme.colorScheme.background)
+        .padding(horizontal = 16.dp, vertical = 8.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
+    // Top compact utility row: position indicator on left; Lyrics, Remove (icon-only), Info aligned on right
     Row(
       modifier = Modifier.fillMaxWidth(),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(12.dp),
+      horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-      AlbumArtwork(
-        artworkPath = track?.artworkPath,
-        contentDescription = track?.album ?: "Album art",
-        cornerRadius = 10.dp,
-        iconSize = 28.dp,
-        modifier = Modifier.size(64.dp),
+      val positionLabel =
+        when {
+          currentIdx >= 0 && uiState.filteredQueueTracks.isNotEmpty() ->
+            "${currentIdx + 1} / ${uiState.filteredQueueTracks.size}"
+          else -> ""
+        }
+      Text(
+        text = if (showLyrics) "Lyrics" else positionLabel,
+        style = MaterialTheme.typography.labelLarge,
+        color =
+          if (showLyrics) MaterialTheme.colorScheme.primary
+          else MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 6.dp),
       )
-      Column(
-        modifier =
-          Modifier.weight(1f)
-            .clip(RoundedCornerShape(8.dp))
-            .tvFocusRing(RoundedCornerShape(8.dp))
-            .clickable(enabled = track != null) { onToggleLyrics() }
-            .padding(vertical = 4.dp)
-            .testTag("compact_metadata_lyrics_toggle"),
-      ) {
-        Text(
-          text = track?.title ?: "No track selected",
-          style = MaterialTheme.typography.titleMedium,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-          text = track?.artist ?: "Select any song below",
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
+
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        IconButton(
+          onClick = onRemoveCurrentTrack,
+          enabled = track != null,
+          modifier = Modifier.size(48.dp).tvFocusRing(CircleShape).testTag("compact_remove_current_track"),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.Delete,
+            contentDescription = stringResource(R.string.action_remove_song),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(22.dp),
+          )
+        }
+        IconButton(
+          onClick = { if (track != null) showTrackInfo = !showTrackInfo },
+          enabled = track != null,
+          modifier = Modifier.size(48.dp).tvFocusRing(CircleShape).testTag("compact_track_info_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.Info,
+            contentDescription = "Track information",
+            tint =
+              if (showTrackInfo) MaterialTheme.colorScheme.primary
+              else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(22.dp),
+          )
+        }
       }
+    }
+
+    // Overlay area spanning everything below the top utility row so TrackInfoCard
+    // has full portrait height to show every row without clipping, while keeping
+    // the top-row Info icon directly tappable to toggle it closed.
+    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+      Column(
+        modifier = Modifier.fillMaxSize(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        // Main artwork or synced lyrics area filling most of the portrait screen
+        Box(
+          modifier = Modifier.weight(1f).fillMaxWidth(),
+          contentAlignment = Alignment.Center,
+        ) {
+          if (showLyrics) {
+            SyncedLyricsPanel(
+              lyricsFlow = lyricsFlow,
+              progressFlow = progressFlow,
+              onSeekTo = onSeekTo,
+              modifier = Modifier.fillMaxSize(),
+            )
+          } else {
+            FittedHeroArtwork(
+              artworkPath = track?.artworkPath,
+              contentDescription = track?.album ?: "Album art",
+              cornerRadius = 20.dp,
+              modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp),
+            )
+          }
+        }
+
+        // Track metadata + live lyric line (also tappable to toggle full lyrics)
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          modifier =
+            Modifier.fillMaxWidth()
+              .clip(RoundedCornerShape(10.dp))
+              .tvFocusRing(RoundedCornerShape(10.dp))
+              .clickable(enabled = track != null) { onToggleLyrics() }
+              .padding(horizontal = 8.dp, vertical = 4.dp)
+              .testTag("compact_metadata_lyrics_toggle"),
+        ) {
+          Text(
+            text = track?.title ?: "Select a track",
+            style = MaterialTheme.typography.headlineSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Spacer(Modifier.height(2.dp))
+          Text(
+            text =
+              if (track != null) "${track.artist} • ${track.album}"
+              else "Expand playlist below to choose a song",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          if (!showLyrics) {
+            LiveLyricCaption(
+              lyricsFlow = lyricsFlow,
+              progressFlow = progressFlow,
+              onClick = onToggleLyrics,
+              modifier = Modifier.padding(top = 4.dp),
+            )
+          }
+        }
+
+        if (uiState.allSourcesUnavailable) {
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.fillMaxWidth().testTag("all_sources_unavailable_banner"),
+          ) {
+            Text(
+              text = stringResource(R.string.all_sources_unavailable_message),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              textAlign = TextAlign.Center,
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+          }
+        }
+
+        PlaybackScrubber(
+          progressFlow = progressFlow,
+          fallbackDurationMs = playback.durationMs.takeIf { it > 0L } ?: (track?.durationMs ?: 0L),
+          enabled = track != null && !uiState.allSourcesUnavailable,
+          onSeekTo = onSeekTo,
+          onTogglePlayPause = onTogglePlayPause,
+        )
+
+        // Symmetrically centered portrait transport controls (Previous / Play-Pause / Next)
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+          horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
       IconButton(
         onClick = onSkipPrevious,
         enabled = track != null,
-        modifier = Modifier.size(48.dp).tvFocusRing(CircleShape),
+        modifier = Modifier.size(54.dp).tvFocusRing(CircleShape).testTag("previous_button"),
       ) {
-        Icon(painterResource(R.drawable.ic_skip_previous), contentDescription = "Previous")
+        Icon(
+          painter = painterResource(R.drawable.ic_skip_previous),
+          contentDescription = "Previous track",
+          modifier = Modifier.size(34.dp),
+        )
       }
       FilledIconButton(
         onClick = onTogglePlayPause,
         enabled = uiState.queueTracks.isNotEmpty(),
-        modifier = Modifier.size(48.dp).tvFocusRing(CircleShape).testTag("compact_play_pause_button"),
+        colors =
+          IconButtonDefaults.filledIconButtonColors(
+            containerColor = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+          ),
+        modifier = Modifier.size(68.dp).tvFocusRing(CircleShape).testTag("compact_play_pause_button"),
       ) {
-        if (playback.isPlaying) {
-          Icon(painter = painterResource(R.drawable.ic_pause), contentDescription = "Pause")
+        if (playback.showPauseControl) {
+          Icon(
+            painter = painterResource(R.drawable.ic_pause),
+            contentDescription = "Pause",
+            modifier = Modifier.size(36.dp),
+          )
         } else {
-          Icon(imageVector = Icons.Rounded.PlayArrow, contentDescription = "Play")
+          Icon(
+            imageVector = Icons.Rounded.PlayArrow,
+            contentDescription = "Play",
+            modifier = Modifier.size(36.dp),
+          )
         }
       }
-      IconButton(
-        onClick = onSkipNext,
-        enabled = track != null,
-        modifier = Modifier.size(48.dp).tvFocusRing(CircleShape),
-      ) {
-        Icon(painterResource(R.drawable.ic_skip_next), contentDescription = "Next")
+          IconButton(
+            onClick = onSkipNext,
+            enabled = track != null,
+            modifier = Modifier.size(54.dp).tvFocusRing(CircleShape).testTag("next_button"),
+          ) {
+            Icon(
+              painter = painterResource(R.drawable.ic_skip_next),
+              contentDescription = "Next track",
+              modifier = Modifier.size(34.dp),
+            )
+          }
+        }
+      }
+
+      if (showTrackInfo && track != null) {
+        Box(
+          modifier =
+            Modifier.fillMaxSize()
+              .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.35f))
+              .clickable { showTrackInfo = false }
+              .padding(horizontal = 4.dp, vertical = 8.dp),
+          contentAlignment = Alignment.Center,
+        ) {
+          TrackInfoCard(
+            track = track,
+            audioFormat = playback.audioFormat?.takeIf { it.trackId == track.id },
+            isUnavailable = track.id in uiState.unavailableTrackIds,
+            focusRequester = infoCardFocusRequester,
+            onDismiss = { showTrackInfo = false },
+            modifier = Modifier.fillMaxWidth(),
+          )
+        }
       }
     }
+  }
+}
 
-    if (uiState.allSourcesUnavailable) {
-      Text(
-        text = stringResource(R.string.all_sources_unavailable_message),
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.fillMaxWidth().testTag("all_sources_unavailable_banner"),
-      )
+@Composable
+private fun CollapsedPlaylistBar(
+  uiState: NtmifyUiState,
+  onExpandClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val total = uiState.queueTracks.size
+  val visible = uiState.filteredQueueTracks.size
+  val subtitle =
+    when {
+      uiState.appliedPlaybackFilter.isNotBlank() || uiState.hasUnappliedFilter ->
+        "$visible/$total filtered"
+      else -> "$total ${if (total == 1) "track" else "tracks"}"
     }
-
-    PlaybackScrubber(
-      progressFlow = progressFlow,
-      fallbackDurationMs = playback.durationMs.takeIf { it > 0L } ?: (track?.durationMs ?: 0L),
-      enabled = track != null && !uiState.allSourcesUnavailable,
-      onSeekTo = onSeekTo,
-      onTogglePlayPause = onTogglePlayPause,
-    )
-
-    if (showLyrics) {
-      SyncedLyricsPanel(
-        lyricsFlow = lyricsFlow,
-        progressFlow = progressFlow,
-        onSeekTo = onSeekTo,
-        modifier = Modifier.fillMaxWidth().height(210.dp),
-      )
-    }
-
+  Surface(
+    onClick = onExpandClick,
+    color = MaterialTheme.colorScheme.surfaceContainerLow,
+    modifier = modifier.heightIn(min = 58.dp).testTag("expand_playlist_button"),
+  ) {
     Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
       verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      OutlinedButton(
-        onClick = onRemoveCurrentTrack,
-        enabled = track != null,
-        modifier =
-          Modifier.heightIn(min = 48.dp)
-            .tvFocusRing(RoundedCornerShape(24.dp))
-            .testTag("compact_remove_current_track"),
-      ) {
-        Icon(Icons.Outlined.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(6.dp))
-        Text("Remove this song")
-      }
-      IconButton(
-        onClick = { if (track != null) showTrackInfo = !showTrackInfo },
-        enabled = track != null,
-        modifier = Modifier.size(48.dp).tvFocusRing(CircleShape).testTag("compact_track_info_button"),
-      ) {
-        Icon(
-          imageVector = Icons.Outlined.Info,
-          contentDescription = "Track information",
-          tint =
-            if (showTrackInfo) MaterialTheme.colorScheme.primary
-            else MaterialTheme.colorScheme.onSurfaceVariant,
-          modifier = Modifier.size(20.dp),
+      Icon(
+        painter = painterResource(R.drawable.ic_queue_music),
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(22.dp),
+      )
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          text = uiState.activePlaylist?.name ?: "Playlist",
+          style = MaterialTheme.typography.titleSmall,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+          text = subtitle,
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
         )
       }
-    }
-
-    if (showTrackInfo && track != null) {
-      TrackInfoCard(
-        track = track,
-        audioFormat = playback.audioFormat?.takeIf { it.trackId == track.id },
-        isUnavailable = track.id in uiState.unavailableTrackIds,
-        focusRequester = infoCardFocusRequester,
-        onDismiss = { showTrackInfo = false },
-        modifier = Modifier.fillMaxWidth(),
+      Icon(
+        imageVector = Icons.Rounded.KeyboardArrowUp,
+        contentDescription = "Expand playlist",
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
       )
+    }
+  }
+}
+
+@Composable
+private fun CompactMiniNowPlayingBar(
+  uiState: NtmifyUiState,
+  progressFlow: StateFlow<PlaybackProgress>,
+  showLyrics: Boolean,
+  onToggleLyrics: () -> Unit,
+  onTogglePlayPause: () -> Unit,
+  onSkipNext: () -> Unit,
+  onSkipPrevious: () -> Unit,
+  onExpandStage: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val track = uiState.currentTrack
+  val playback = uiState.playback
+  val progress by progressFlow.collectAsStateWithLifecycle()
+  val duration = (progress.durationMs.takeIf { it > 0L } ?: playback.durationMs).coerceAtLeast(1L)
+  val frac = (progress.positionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+
+  Surface(
+    color = MaterialTheme.colorScheme.surface,
+    modifier = modifier,
+  ) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+      Row(
+        modifier =
+          Modifier.fillMaxWidth()
+            .clickable(onClick = onExpandStage)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        AlbumArtwork(
+          artworkPath = track?.artworkPath,
+          contentDescription = track?.album ?: "Album art",
+          cornerRadius = 8.dp,
+          iconSize = 20.dp,
+          modifier = Modifier.size(44.dp),
+        )
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = track?.title ?: "Select a track",
+            style = MaterialTheme.typography.titleSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Text(
+            text = track?.artist ?: "",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        IconButton(
+          onClick = onSkipPrevious,
+          enabled = track != null,
+          modifier = Modifier.size(48.dp),
+        ) {
+          Icon(painterResource(R.drawable.ic_skip_previous), contentDescription = "Previous")
+        }
+        FilledIconButton(
+          onClick = onTogglePlayPause,
+          enabled = uiState.queueTracks.isNotEmpty(),
+          modifier = Modifier.size(48.dp).testTag("compact_play_pause_button"),
+        ) {
+          if (playback.showPauseControl) {
+            Icon(painter = painterResource(R.drawable.ic_pause), contentDescription = "Pause")
+          } else {
+            Icon(imageVector = Icons.Rounded.PlayArrow, contentDescription = "Play")
+          }
+        }
+        IconButton(
+          onClick = onSkipNext,
+          enabled = track != null,
+          modifier = Modifier.size(48.dp),
+        ) {
+          Icon(painterResource(R.drawable.ic_skip_next), contentDescription = "Next")
+        }
+      }
+      Box(
+        modifier =
+          Modifier.fillMaxWidth()
+            .height(2.dp)
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+      ) {
+        Box(
+          modifier =
+            Modifier.fillMaxWidth(frac)
+              .fillMaxHeight()
+              .background(MaterialTheme.colorScheme.primary),
+        )
+      }
     }
   }
 }
@@ -1105,6 +1383,7 @@ private fun RandomizedQueueSection(
   filterFocusRequester: FocusRequester? = null,
   focusNowPlayingTrigger: Int = 0,
   onRequestFocusNowPlaying: () -> Unit = {},
+  onCollapseClick: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val listState = rememberLazyListState()
@@ -1225,6 +1504,18 @@ private fun RandomizedQueueSection(
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
+      }
+      if (onCollapseClick != null) {
+        IconButton(
+          onClick = onCollapseClick,
+          modifier = Modifier.size(48.dp).testTag("collapse_playlist_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.KeyboardArrowDown,
+            contentDescription = "Collapse playlist",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
       }
     }
 

@@ -26,9 +26,13 @@ class PlaylistRepository(private val dao: PlaylistDao) {
   suspend fun getPlaylistFoldersOnce(playlistId: Long): List<PlaylistFolderEntity> =
     dao.getPlaylistFolders(playlistId)
 
+  suspend fun getPlaylistsOnce(): List<PlaylistSummary> = dao.getPlaylistsOnce()
+
   suspend fun getPlaylistOnce(playlistId: Long): PlaylistEntity? = dao.getPlaylist(playlistId)
 
   suspend fun getTracksOnce(playlistId: Long): List<TrackEntity> = dao.getTracks(playlistId)
+
+  suspend fun searchTracks(query: String): List<TrackEntity> = dao.searchTracks(query)
 
   suspend fun updateTrackLyricsPath(trackId: Long, lyricsPath: String?) {
     dao.updateTrackLyricsPath(trackId, lyricsPath)

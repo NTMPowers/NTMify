@@ -10,6 +10,8 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -88,7 +90,13 @@ class ZeroConfigDiscovery(private val context: Context) {
 
         override fun onServiceFound(serviceInfo: NsdServiceInfo) {
           try {
-            if (serviceInfo.serviceType.contains("_smb", ignoreCase = true)) {
+            val type = serviceInfo.serviceType
+            if (type.isNullOrBlank() || type.contains("_smb", ignoreCase = true)) {
+              // On Android 17+ device picker results may already carry resolved host addresses.
+              extractDiscoveredHost(serviceInfo)?.let { immediate ->
+                discovered[immediate.serviceName] = immediate
+                trySend(discovered.values.sortedBy { it.serviceName.lowercase() })
+              }
               resolveQueue.trySend(serviceInfo)
             }
           } catch (_: Throwable) {
@@ -126,45 +134,166 @@ class ZeroConfigDiscovery(private val context: Context) {
     }
   }
 
+  /**
+   * Launches the Android 17+ (API 37+) system-mediated NSD device picker for SMB servers.
+   * When the user selects a device (e.g. TrueNAS), emits the resolved [DiscoveredNasHost]
+   * without requiring broad ACCESS_LOCAL_NETWORK permission.
+   */
+  suspend fun pickSmbServerWithSystemPicker(): DiscoveredNasHost? {
+    if (Build.VERSION.SDK_INT < 37) return null
+    val nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return null
+    val ioExecutor = Dispatchers.IO.asExecutor()
+    return withTimeoutOrNull(60_000L) {
+      suspendCancellableCoroutine { continuation ->
+        val callback =
+          object : NsdManager.ServiceInfoCallback {
+            override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+              if (continuation.isActive) continuation.resume(null)
+            }
+
+            override fun onServiceUpdated(updatedInfo: NsdServiceInfo) {
+              try {
+                val host = extractDiscoveredHost(updatedInfo)
+                if (host != null) {
+                  try {
+                    nsdManager.unregisterServiceInfoCallback(this)
+                  } catch (_: Throwable) {
+                  }
+                  if (continuation.isActive) continuation.resume(host)
+                }
+              } catch (_: Throwable) {
+                if (continuation.isActive) continuation.resume(null)
+              }
+            }
+
+            override fun onServiceLost() {}
+
+            override fun onServiceInfoCallbackUnregistered() {
+              if (continuation.isActive) continuation.resume(null)
+            }
+          }
+
+        try {
+          val request =
+            android.net.nsd.DiscoveryRequest.Builder("_smb._tcp.")
+              .setFlags(android.net.nsd.DiscoveryRequest.FLAG_SHOW_PICKER)
+              .build()
+          nsdManager.registerServiceInfoCallback(request, ioExecutor, callback)
+          continuation.invokeOnCancellation {
+            try {
+              nsdManager.unregisterServiceInfoCallback(callback)
+            } catch (_: Throwable) {
+            }
+          }
+        } catch (_: Throwable) {
+          if (continuation.isActive) continuation.resume(null)
+        }
+      }
+    }
+  }
+
+  /**
+   * Extracts a [DiscoveredNasHost] without ever calling [InetAddress.getHostName], which triggers
+   * a blocking reverse-DNS network call and throws [android.os.NetworkOnMainThreadException] on
+   * Android's UI thread.
+   */
+  @Suppress("DEPRECATION")
+  private fun extractDiscoveredHost(info: NsdServiceInfo): DiscoveredNasHost? {
+    val serviceName = info.serviceName?.takeIf { it.isNotBlank() } ?: return null
+    val port = if (info.port > 0) info.port else 445
+    val rawHostname =
+      if (Build.VERSION.SDK_INT >= 36) {
+        try {
+          info.hostname
+            ?.trim()
+            ?.trimEnd('.')
+            ?.takeIf { it.isNotBlank() && !isNumericIp(it) }
+            ?.let { if ('.' in it) it else "$it.local" }
+        } catch (_: Throwable) {
+          null
+        }
+      } else {
+        null
+      }
+    val fallbackHost = rawHostname ?: buildLocalHostnameFallback(serviceName)
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      val addresses = try { info.hostAddresses } catch (_: Throwable) { emptyList() }
+      val preferred = pickPreferredIp(addresses)
+      val ipString = preferred?.hostAddress?.substringBefore('%')
+      if (!ipString.isNullOrBlank()) {
+        return DiscoveredNasHost(
+          serviceName = serviceName,
+          hostAddress = ipString,
+          port = port,
+          fallbackHost = fallbackHost,
+        )
+      }
+    }
+    val inetHost = try { info.host } catch (_: Throwable) { null }
+    val ipString = inetHost?.hostAddress?.substringBefore('%')
+    if (!ipString.isNullOrBlank()) {
+      return DiscoveredNasHost(
+        serviceName = serviceName,
+        hostAddress = ipString,
+        port = port,
+        fallbackHost = fallbackHost,
+      )
+    }
+    return null
+  }
+
   @Suppress("DEPRECATION")
   private suspend fun resolveServiceCompat(
     nsdManager: NsdManager,
     serviceInfo: NsdServiceInfo,
   ): DiscoveredNasHost? = suspendCancellableCoroutine { continuation ->
+    extractDiscoveredHost(serviceInfo)?.let { immediate ->
+      if (continuation.isActive) continuation.resume(immediate)
+      return@suspendCancellableCoroutine
+    }
+
+    val startLegacyResolve: () -> Unit = {
+      try {
+        nsdManager.resolveService(
+          serviceInfo,
+          object : NsdManager.ResolveListener {
+            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+              if (continuation.isActive) continuation.resume(null)
+            }
+
+            override fun onServiceResolved(resolved: NsdServiceInfo) {
+              try {
+                val host = extractDiscoveredHost(resolved)
+                if (continuation.isActive) continuation.resume(host)
+              } catch (_: Throwable) {
+                if (continuation.isActive) continuation.resume(null)
+              }
+            }
+          },
+        )
+      } catch (_: Throwable) {
+        if (continuation.isActive) continuation.resume(null)
+      }
+    }
+
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-      val executor = context.mainExecutor
+      val ioExecutor = Dispatchers.IO.asExecutor()
       val callback =
         object : NsdManager.ServiceInfoCallback {
           override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
-            if (continuation.isActive) continuation.resume(null)
+            startLegacyResolve()
           }
 
           override fun onServiceUpdated(updatedInfo: NsdServiceInfo) {
             try {
-              val addresses = updatedInfo.hostAddresses
-              val preferred = pickPreferredIp(addresses)
-              val ipString = preferred?.hostAddress?.substringBefore('%')
-              // Preserve original hostname without forcing DNS lookup
-              val rawHostName =
-                addresses.firstOrNull { !it.hostName.isNullOrBlank() && it.hostName != ipString }
-                  ?.hostName
-                  ?.takeIf { !isNumericIp(it) }
-                  ?: buildLocalHostnameFallback(updatedInfo.serviceName)
-              if (!ipString.isNullOrBlank()) {
+              val host = extractDiscoveredHost(updatedInfo)
+              if (host != null) {
                 try {
                   nsdManager.unregisterServiceInfoCallback(this)
                 } catch (_: Throwable) {
                 }
-                if (continuation.isActive) {
-                  continuation.resume(
-                    DiscoveredNasHost(
-                      serviceName = updatedInfo.serviceName,
-                      hostAddress = ipString,
-                      port = if (updatedInfo.port > 0) updatedInfo.port else 445,
-                      fallbackHost = rawHostName,
-                    )
-                  )
-                }
+                if (continuation.isActive) continuation.resume(host)
               }
             } catch (_: Throwable) {
               if (continuation.isActive) continuation.resume(null)
@@ -177,7 +306,7 @@ class ZeroConfigDiscovery(private val context: Context) {
         }
 
       try {
-        nsdManager.registerServiceInfoCallback(serviceInfo, executor, callback)
+        nsdManager.registerServiceInfoCallback(serviceInfo, ioExecutor, callback)
         continuation.invokeOnCancellation {
           try {
             nsdManager.unregisterServiceInfoCallback(callback)
@@ -185,46 +314,10 @@ class ZeroConfigDiscovery(private val context: Context) {
           }
         }
       } catch (_: Throwable) {
-        if (continuation.isActive) continuation.resume(null)
+        startLegacyResolve()
       }
     } else {
-      try {
-        nsdManager.resolveService(
-          serviceInfo,
-          object : NsdManager.ResolveListener {
-            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
-              if (continuation.isActive) continuation.resume(null)
-            }
-
-            override fun onServiceResolved(resolved: NsdServiceInfo) {
-              try {
-                val inetHost = resolved.host
-                val ipString = inetHost?.hostAddress?.substringBefore('%')
-                val hostNameFallback =
-                  inetHost?.hostName
-                    ?.takeIf { it.isNotBlank() && it != ipString && !isNumericIp(it) }
-                    ?: buildLocalHostnameFallback(resolved.serviceName)
-                if (!ipString.isNullOrBlank() && continuation.isActive) {
-                  continuation.resume(
-                    DiscoveredNasHost(
-                      serviceName = resolved.serviceName,
-                      hostAddress = ipString,
-                      port = if (resolved.port > 0) resolved.port else 445,
-                      fallbackHost = hostNameFallback,
-                    )
-                  )
-                } else if (continuation.isActive) {
-                  continuation.resume(null)
-                }
-              } catch (_: Throwable) {
-                if (continuation.isActive) continuation.resume(null)
-              }
-            }
-          },
-        )
-      } catch (_: Throwable) {
-        if (continuation.isActive) continuation.resume(null)
-      }
+      startLegacyResolve()
     }
   }
 

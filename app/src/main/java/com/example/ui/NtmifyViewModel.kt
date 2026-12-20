@@ -87,6 +87,7 @@ data class NasBrowserState(
   val breadcrumbs: List<String> = emptyList(),
   val entries: List<SmbDirectoryItem> = emptyList(),
   val isLoadingEntries: Boolean = false,
+  val completedLoadKey: String = "",
   val isScanning: Boolean = false,
   val scanProgress: ScanProgress? = null,
   val errorMessage: String? = null,
@@ -116,7 +117,7 @@ data class NtmifyUiState(
     get() = queueSearchQuery.trim() != appliedPlaybackFilter
 
   val shouldKeepScreenOn: Boolean
-    get() = preferences.keepScreenOnWhilePlaying && playback.isPlaying
+    get() = preferences.keepScreenOnWhilePlaying && (playback.isPlaying || playback.showPauseControl)
 }
 
 sealed interface UiEvent {
@@ -292,7 +293,6 @@ class NtmifyViewModel(
 
   init {
     playbackController.connect()
-    startZeroConfigDiscovery(autoStopAfterMs = 12_000L)
     refreshStorageVolumes()
 
     viewModelScope.launch {
@@ -460,16 +460,14 @@ class NtmifyViewModel(
   }
 
   fun setDestination(dest: AppDestination) {
-    val previous = destinationFlow.value
     destinationFlow.value = dest
     if (dest == AppDestination.NAS) {
       refreshStorageVolumes()
-      startZeroConfigDiscovery(autoStopAfterMs = 25_000L)
+      if (_nasState.value.activeSourceTab == SourceType.SMB) {
+        startZeroConfigDiscovery(autoStopAfterMs = 60_000L)
+      }
     } else {
       stopZeroConfigDiscovery()
-    }
-    if (dest == AppDestination.PLAYER && previous != AppDestination.PLAYER) {
-      playIfPaused()
     }
   }
 
@@ -499,7 +497,7 @@ class NtmifyViewModel(
       )
     }
     if (tab == SourceType.SMB) {
-      startZeroConfigDiscovery(autoStopAfterMs = 25_000L)
+      startZeroConfigDiscovery(autoStopAfterMs = 60_000L)
     } else {
       stopZeroConfigDiscovery()
       refreshStorageVolumes()
@@ -586,7 +584,7 @@ class NtmifyViewModel(
       sourceAvailabilityMonitor.triggerImmediateRecheck()
       return
     }
-    if (state.playback.isPlaying) return
+    if (state.playback.isPlaying || state.playback.showPauseControl) return
     if (state.playback.currentTrackId == null && state.filteredQueueTracks.isNotEmpty()) {
       playbackController.loadQueue(state.filteredQueueTracks, startIndex = 0, playWhenReady = true)
     } else if (state.filteredQueueTracks.isNotEmpty()) {
@@ -616,7 +614,9 @@ class NtmifyViewModel(
   fun rerandomizeQueue() {
     val state = uiState.value
     val playlistId = state.activePlaylist?.id ?: return
-    val activeId = if (state.playback.isPlaying) state.playback.currentTrackId else null
+    val activeId =
+      if (state.playback.isPlaying || state.playback.showPauseControl) state.playback.currentTrackId
+      else null
     val activeFilter = appliedFilterFlow.value
     viewModelScope.launch {
       val reorderedAll =
@@ -846,7 +846,11 @@ class NtmifyViewModel(
     }
   }
 
+  private var activeBrowseJob: Job? = null
+
   private fun loadLocalDirectory(volume: StorageVolumeInfo, breadcrumbs: List<String>) {
+    activeBrowseJob?.cancel()
+    val loadKey = "vol:${volume.sourceId}:${breadcrumbs.joinToString("/")}"
     _nasState.update {
       it.copy(
         breadcrumbs = breadcrumbs,
@@ -855,30 +859,53 @@ class NtmifyViewModel(
       )
     }
     val relativePath = breadcrumbs.joinToString("/")
-    viewModelScope.launch {
-      localAndUsbRepository
-        .listDirectory(volume, relativePath)
-        .onSuccess { items ->
-          _nasState.update {
-            it.copy(entries = items, isLoadingEntries = false, errorMessage = null)
+    activeBrowseJob =
+      viewModelScope.launch {
+        localAndUsbRepository
+          .listDirectory(volume, relativePath)
+          .onSuccess { items ->
+            _nasState.update {
+              it.copy(
+                entries = items,
+                isLoadingEntries = false,
+                completedLoadKey = loadKey,
+                errorMessage = null,
+              )
+            }
           }
-        }
-        .onFailure { err ->
-          _nasState.update {
-            it.copy(
-              isLoadingEntries = false,
-              errorMessage = err.localizedMessage ?: "Unable to open folder",
-            )
+          .onFailure { err ->
+            _nasState.update {
+              it.copy(
+                entries = emptyList(),
+                isLoadingEntries = false,
+                completedLoadKey = loadKey,
+                errorMessage = err.localizedMessage ?: "Unable to open folder",
+              )
+            }
           }
-        }
-    }
+      }
   }
 
   // --- Network Discovery (IP-first + hostname fallback) & SMB Browser Actions ---
 
-  fun startZeroConfigDiscovery(autoStopAfterMs: Long = 20_000L) {
+  private fun hasLocalNetworkPermission(): Boolean {
+    if (android.os.Build.VERSION.SDK_INT < 37) return true
+    return androidx.core.content.ContextCompat.checkSelfPermission(
+      appContext,
+      "android.permission.ACCESS_LOCAL_NETWORK",
+    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+  }
+
+  fun startZeroConfigDiscovery(autoStopAfterMs: Long = 60_000L) {
     discoveryJob?.cancel()
     discoveryTimeoutJob?.cancel()
+    // On Android 17+ without ACCESS_LOCAL_NETWORK, calling discoverServices pops the system
+    // device picker where passive discovery isn't supported reliably. Let the user explicitly
+    // grant permission or tap Rescan to open the picker and immediately connect.
+    if (!hasLocalNetworkPermission()) {
+      _nasState.update { it.copy(isDiscovering = false) }
+      return
+    }
     _nasState.update { it.copy(isDiscovering = true, errorMessage = null) }
     discoveryJob =
       viewModelScope.launch {
@@ -895,6 +922,42 @@ class NtmifyViewModel(
       viewModelScope.launch {
         delay(autoStopAfterMs)
         stopZeroConfigDiscovery()
+      }
+  }
+
+  fun pickServerWithSystemPicker() {
+    discoveryJob?.cancel()
+    discoveryTimeoutJob?.cancel()
+    if (hasLocalNetworkPermission()) {
+      startZeroConfigDiscovery(autoStopAfterMs = 60_000L)
+      return
+    }
+    if (android.os.Build.VERSION.SDK_INT < 37) return
+    _nasState.update { it.copy(isDiscovering = true, errorMessage = null) }
+    discoveryJob =
+      viewModelScope.launch {
+        val picked = zeroConfigDiscovery.pickSmbServerWithSystemPicker()
+        _nasState.update { it.copy(isDiscovering = false) }
+        if (picked != null) {
+          if (picked.fallbackHost.isNotBlank()) {
+            smbRepository.registerHostFallback(picked.hostAddress, picked.fallbackHost)
+          }
+          _nasState.update { state ->
+            val merged =
+              (state.discoveredHosts.filterNot { it.serviceName == picked.serviceName && it.hostAddress == picked.hostAddress } + picked)
+                .sortedBy { it.serviceName.lowercase(Locale.ROOT) }
+            state.copy(discoveredHosts = merged)
+          }
+          connectToHost(
+            hostAddress = picked.hostAddress,
+            displayName = picked.serviceName,
+            port = picked.port,
+            useGuest = true,
+            username = "",
+            password = "",
+            fallbackHost = picked.fallbackHost,
+          )
+        }
       }
   }
 
@@ -945,34 +1008,44 @@ class NtmifyViewModel(
       )
     }
 
-    viewModelScope.launch {
-      playlistRepository.upsertSavedHost(
-        SavedHostEntity(
-          hostAddress = hostAddress,
-          displayName = displayName,
-          port = port,
-          useGuest = useGuest,
-          username = username,
-          password = password,
-          fallbackHost = fallbackHost,
+    activeBrowseJob?.cancel()
+    val loadKey = "host:$hostAddress"
+    activeBrowseJob =
+      viewModelScope.launch {
+        playlistRepository.upsertSavedHost(
+          SavedHostEntity(
+            hostAddress = hostAddress,
+            displayName = displayName,
+            port = port,
+            useGuest = useGuest,
+            username = username,
+            password = password,
+            fallbackHost = fallbackHost,
+          )
         )
-      )
-      smbRepository
-        .listShares(hostAddress, port, fallbackHost)
-        .onSuccess { shareList ->
-          _nasState.update {
-            it.copy(shares = shareList, isLoadingEntries = false, errorMessage = null)
+        smbRepository
+          .listShares(hostAddress, port, fallbackHost)
+          .onSuccess { shareList ->
+            _nasState.update {
+              it.copy(
+                shares = shareList,
+                isLoadingEntries = false,
+                completedLoadKey = loadKey,
+                errorMessage = null,
+              )
+            }
           }
-        }
-        .onFailure { err ->
-          _nasState.update {
-            it.copy(
-              isLoadingEntries = false,
-              errorMessage = err.localizedMessage ?: "Could not connect to $displayName",
-            )
+          .onFailure { err ->
+            _nasState.update {
+              it.copy(
+                shares = emptyList(),
+                isLoadingEntries = false,
+                completedLoadKey = loadKey,
+                errorMessage = err.localizedMessage ?: "Could not connect to $displayName",
+              )
+            }
           }
-        }
-    }
+      }
   }
 
   fun openShare(shareName: String) {
@@ -1043,12 +1116,20 @@ class NtmifyViewModel(
       return true
     }
     _nasState.update {
-      it.copy(selectedShare = null, entries = emptyList(), errorMessage = null)
+      it.copy(
+        selectedShare = null,
+        breadcrumbs = emptyList(),
+        entries = emptyList(),
+        completedLoadKey = state.selectedHost?.let { h -> "host:${h.hostAddress}" }.orEmpty(),
+        errorMessage = null,
+      )
     }
     return true
   }
 
   private fun loadSmbFolder(host: HostTarget, share: String, breadcrumbs: List<String>) {
+    activeBrowseJob?.cancel()
+    val loadKey = "smb:${host.hostAddress}:$share:${breadcrumbs.joinToString("/")}"
     _nasState.update {
       it.copy(
         breadcrumbs = breadcrumbs,
@@ -1057,23 +1138,31 @@ class NtmifyViewModel(
       )
     }
     val relativePath = breadcrumbs.joinToString("\\")
-    viewModelScope.launch {
-      smbRepository
-        .listDirectory(host.hostAddress, host.port, share, relativePath, host.fallbackHost)
-        .onSuccess { items ->
-          _nasState.update {
-            it.copy(entries = items, isLoadingEntries = false, errorMessage = null)
+    activeBrowseJob =
+      viewModelScope.launch {
+        smbRepository
+          .listDirectory(host.hostAddress, host.port, share, relativePath, host.fallbackHost)
+          .onSuccess { items ->
+            _nasState.update {
+              it.copy(
+                entries = items,
+                isLoadingEntries = false,
+                completedLoadKey = loadKey,
+                errorMessage = null,
+              )
+            }
           }
-        }
-        .onFailure { err ->
-          _nasState.update {
-            it.copy(
-              isLoadingEntries = false,
-              errorMessage = err.localizedMessage ?: "Unable to open folder",
-            )
+          .onFailure { err ->
+            _nasState.update {
+              it.copy(
+                entries = emptyList(),
+                isLoadingEntries = false,
+                completedLoadKey = loadKey,
+                errorMessage = err.localizedMessage ?: "Unable to open folder",
+              )
+            }
           }
-        }
-    }
+      }
   }
 
   // --- Multi-Location Checkbox Selection (Folders & Individual Files across Local, USB, SMB) ---

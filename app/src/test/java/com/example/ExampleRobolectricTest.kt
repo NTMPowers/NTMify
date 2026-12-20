@@ -377,4 +377,391 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("playlist_now_playing_1", useUnmergedTree = true).assertIsDisplayed()
     composeTestRule.onNodeWithText("Now playing").assertIsDisplayed()
   }
+
+  @Test
+  fun `play pause button stays Pause during buffering and track changes`() {
+    val track =
+      TrackEntity(
+        id = 1L,
+        playlistId = 1L,
+        smbUri = "file:///storage/emulated/0/Music/song.flac",
+        host = "primary",
+        port = 0,
+        shareName = "Internal storage",
+        relativePath = "Music/song.flac",
+        fileName = "song.flac",
+        title = "Song",
+        artist = "Artist",
+        album = "Album",
+        hasTagTitle = true,
+        hasTagArtist = true,
+        durationMs = 180_000L,
+        fileSizeBytes = 10_000_000L,
+        artworkPath = null,
+        originalOrder = 0,
+        playOrder = 0,
+        sourceType = SourceType.LOCAL.name,
+        sourceId = "primary",
+      )
+    val uiState =
+      NtmifyUiState(
+        playlists =
+          listOf(
+            PlaylistSummary(
+              id = 1L,
+              name = "Mix",
+              sourceLabel = "Local",
+              isRandomMode = true,
+              createdAt = 0L,
+              trackCount = 1,
+            )
+          ),
+        activePlaylist = PlaylistEntity(id = 1L, name = "Mix", sourceLabel = "Local", isRandomMode = true),
+        queueTracks = listOf(track),
+        filteredQueueTracks = listOf(track),
+        currentTrack = track,
+        playback =
+          PlaybackState(
+            isConnected = true,
+            isPlaying = false,
+            playWhenReady = true,
+            isBuffering = true,
+            playbackEnded = false,
+            currentTrackId = 1L,
+          ),
+        isReady = true,
+      )
+
+    composeTestRule.setContent {
+      NtmifyTheme(darkTheme = false) {
+        PlayerAndQueuePane(
+          uiState = uiState,
+          progressFlow = MutableStateFlow(PlaybackProgress(positionMs = 0L, durationMs = 180_000L)),
+          lyricsFlow = MutableStateFlow(ParsedLyrics(emptyList(), isSynced = false)),
+          onSelectPlaylist = {},
+          onPlayTrack = {},
+          onTogglePlayPause = {},
+          onSkipNext = {},
+          onSkipPrevious = {},
+          onSeekTo = {},
+          onRerandomize = {},
+          onToggleRandomMode = {},
+          onCycleRepeat = {},
+          onRemoveTrack = {},
+          onRemoveCurrentTrack = {},
+          onSearchQueryChange = {},
+          onCommitSearchFilter = {},
+          onClearSearchFilter = {},
+          onBrowseNasClick = {},
+        )
+      }
+    }
+
+    composeTestRule.onNodeWithTag("play_pause_button").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("play_pause_button", useUnmergedTree = true).assertIsDisplayed()
+    val hasPauseIcon =
+      runCatching {
+        composeTestRule.onNodeWithTag("play_pause_button")
+          .fetchSemanticsNode()
+          .let { merged ->
+            merged.config.getOrElse(androidx.compose.ui.semantics.SemanticsProperties.ContentDescription) { emptyList() } +
+              merged.children.flatMap { child ->
+                child.config.getOrElse(androidx.compose.ui.semantics.SemanticsProperties.ContentDescription) { emptyList() }
+              }
+          }
+          .any { it.equals("Pause", ignoreCase = true) }
+      }.getOrDefault(false)
+    assertTrue("Expected Pause icon during buffering when playWhenReady=true", hasPauseIcon)
+  }
+
+  @Test
+  @Config(sdk = [36], qualifiers = "w360dp-h800dp-port")
+  fun `files browser stacks header text above buttons in portrait phone mode`() {
+    composeTestRule.setContent {
+      NtmifyTheme(darkTheme = false) {
+        com.example.ui.screens.NasBrowserPane(
+          nasState = com.example.ui.NasBrowserState(activeSourceTab = SourceType.SMB),
+          playlists = emptyList(),
+          suggestedPlaylistName = "New playlist",
+          currentFolderKey = null,
+          buildEntryKey = { it.relativePath },
+          onSelectSourceTab = {},
+          onRefreshVolumes = {},
+          onOpenVolume = {},
+          onSafTreeGranted = {},
+          onSafFilesSelected = {},
+          onRescanLan = {},
+          onConnectHost = { _, _, _, _, _, _, _ -> },
+          onOpenShare = {},
+          onOpenFolder = {},
+          onNavigateToBreadcrumb = {},
+          onNavigateUp = { false },
+          onSelectTargetPlaylist = {},
+          onToggleEntrySelection = {},
+          onToggleCurrentFolderSelection = {},
+          onRemoveSelectedFolder = {},
+          onApplyNewPlaylist = {},
+          onSyncExistingPlaylist = {},
+          onCancelScan = {},
+        )
+      }
+    }
+
+    val subtitleBounds =
+      composeTestRule.onNodeWithText("Browse local storage, USB drives, or network file shares")
+        .assertIsDisplayed()
+        .fetchSemanticsNode()
+        .boundsInRoot
+    val rescanBounds =
+      composeTestRule.onNodeWithTag("rescan_lan_button")
+        .assertIsDisplayed()
+        .fetchSemanticsNode()
+        .boundsInRoot
+
+    assertTrue(
+      "Expected Files subtitle ($subtitleBounds) above Rescan button ($rescanBounds)",
+      subtitleBounds.bottom <= rescanBounds.top && subtitleBounds.width > 250f,
+    )
+  }
+
+  @Test
+  @Config(sdk = [36], qualifiers = "w360dp-h800dp-port")
+  fun `portrait player shows full now playing stage with top-row icons, lyrics toggle, and collapsible playlist`() {
+    val track =
+      TrackEntity(
+        id = 42L,
+        playlistId = 1L,
+        smbUri = "smb://192.168.1.5/Music/song.flac",
+        host = "192.168.1.5",
+        port = 445,
+        shareName = "Music",
+        relativePath = "song.flac",
+        fileName = "song.flac",
+        title = "Midnight Harbor",
+        artist = "Sora",
+        album = "Coastlines",
+        hasTagTitle = true,
+        hasTagArtist = true,
+        durationMs = 215_000L,
+        fileSizeBytes = 14_000_000L,
+        artworkPath = null,
+        originalOrder = 0,
+        playOrder = 0,
+      )
+    val playlist = PlaylistEntity(id = 1L, name = "Favorites", sourceLabel = "NAS", isRandomMode = true)
+    val summary =
+      PlaylistSummary(
+        id = 1L,
+        name = "Favorites",
+        sourceLabel = "NAS",
+        isRandomMode = true,
+        createdAt = 0L,
+        trackCount = 1,
+      )
+    val uiState =
+      NtmifyUiState(
+        playlists = listOf(summary),
+        activePlaylist = playlist,
+        queueTracks = listOf(track),
+        filteredQueueTracks = listOf(track),
+        currentTrack = track,
+        playback =
+          PlaybackState(
+            isConnected = true,
+            isPlaying = true,
+            playWhenReady = true,
+            currentTrackId = 42L,
+          ),
+        isReady = true,
+      )
+
+    composeTestRule.setContent {
+      NtmifyTheme(darkTheme = false) {
+        PlayerAndQueuePane(
+          uiState = uiState,
+          progressFlow = MutableStateFlow(PlaybackProgress(positionMs = 10_000L, durationMs = 215_000L)),
+          lyricsFlow = MutableStateFlow(ParsedLyrics(listOf(LyricLine(0L, "Hello harbor")), isSynced = true)),
+          onSelectPlaylist = {},
+          onPlayTrack = {},
+          onTogglePlayPause = {},
+          onSkipNext = {},
+          onSkipPrevious = {},
+          onSeekTo = {},
+          onRerandomize = {},
+          onToggleRandomMode = {},
+          onCycleRepeat = {},
+          onRemoveTrack = {},
+          onRemoveCurrentTrack = {},
+          onSearchQueryChange = {},
+          onCommitSearchFilter = {},
+          onClearSearchFilter = {},
+          onBrowseNasClick = {},
+        )
+      }
+    }
+
+    // Default collapsed state: top-row Remove & Info aligned; Lyrics & Repeat icons removed in portrait
+    composeTestRule.onNodeWithTag("compact_lyrics_toggle_button").assertDoesNotExist()
+    composeTestRule.onNodeWithTag("repeat_mode_button").assertDoesNotExist()
+    val removeBounds = composeTestRule.onNodeWithTag("compact_remove_current_track").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+    val infoBounds = composeTestRule.onNodeWithTag("compact_track_info_button").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+    assertTrue("Top-row buttons should be vertically aligned", kotlin.math.abs(removeBounds.top - infoBounds.top) < 2f)
+
+    // Verify Play/Pause is symmetrically centered between Previous and Next
+    val prevBounds = composeTestRule.onNodeWithTag("previous_button").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+    val playBounds = composeTestRule.onNodeWithTag("compact_play_pause_button").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+    val nextBounds = composeTestRule.onNodeWithTag("next_button").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+    val prevToPlayGap = playBounds.left - prevBounds.right
+    val playToNextGap = nextBounds.left - playBounds.right
+    assertTrue(
+      "Play/Pause should be symmetrically centered between Previous and Next",
+      kotlin.math.abs(prevToPlayGap - playToNextGap) < 2f,
+    )
+
+    val expandBar = composeTestRule.onNodeWithTag("expand_playlist_button").assertIsDisplayed()
+    assertTrue("Collapsed playlist bar should sit near bottom", expandBar.fetchSemanticsNode().boundsInRoot.top > 500f)
+
+    // Verify Track information OSD shows all rows including File, Location, and Lyrics unclipped
+    composeTestRule.onNodeWithTag("compact_track_info_button").performClick()
+    val cardBounds = composeTestRule.onNodeWithTag("track_info_card").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+    val lyricsLabelBounds = composeTestRule.onNodeWithText("Lyrics").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+    assertTrue("Lyrics row should fit completely inside info card", lyricsLabelBounds.bottom <= cardBounds.bottom + 1f)
+    composeTestRule.onNodeWithText("Location").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("compact_track_info_button").performClick()
+    composeTestRule.onNodeWithTag("track_info_card").assertDoesNotExist()
+
+    // Toggle lyrics by tapping track metadata in portrait
+    composeTestRule.onNodeWithTag("compact_metadata_lyrics_toggle").performClick()
+    composeTestRule.onNodeWithText("Lyrics").assertIsDisplayed()
+
+    // Expand playlist drawer and then collapse it again
+    expandBar.performClick()
+    composeTestRule.onNodeWithTag("queue_list").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("collapse_playlist_button").assertIsDisplayed().performClick()
+    composeTestRule.onNodeWithTag("expand_playlist_button").assertIsDisplayed()
+  }
+
+  @Test
+  fun `playback commands include remove, switch playlist, and skip for Android Auto`() {
+    val actions = com.example.playback.PlaybackCommands.ALL_CUSTOM_COMMANDS.map { it.customAction }
+    assertTrue(actions.contains(com.example.playback.PlaybackCommands.ACTION_REMOVE_CURRENT_TRACK))
+    assertTrue(actions.contains(com.example.playback.PlaybackCommands.ACTION_CYCLE_PLAYLIST))
+    assertTrue(actions.contains(com.example.playback.PlaybackCommands.ACTION_SKIP_NEXT))
+    assertTrue(actions.contains(com.example.playback.PlaybackCommands.ACTION_SKIP_PREVIOUS))
+  }
+
+  @Test
+  fun `queue from current rotates starting at active track`() {
+    val tracks =
+      (1..5).map { i ->
+        TrackEntity(
+          id = i.toLong(),
+          playlistId = 1L,
+          smbUri = "file:///Music/t$i.flac",
+          host = "primary",
+          port = 0,
+          shareName = "Internal storage",
+          relativePath = "Music/t$i.flac",
+          fileName = "t$i.flac",
+          title = "Track $i",
+          artist = "Artist",
+          album = "Album",
+          hasTagTitle = true,
+          hasTagArtist = true,
+          durationMs = 180_000L,
+          fileSizeBytes = 10_000_000L,
+          artworkPath = null,
+          originalOrder = i,
+          playOrder = i,
+          sourceType = SourceType.LOCAL.name,
+          sourceId = "primary",
+        )
+      }
+    val coordinator = com.example.playback.PlaybackQueueCoordinator()
+    coordinator.setQueue(tracks, startIndex = 2)
+    assertEquals(listOf(3L, 4L, 5L, 1L, 2L), coordinator.getQueueFromCurrent().map { it.id })
+
+    coordinator.setRepeatMode(com.example.data.RepeatModePref.OFF)
+    assertEquals(listOf(3L, 4L, 5L), coordinator.getQueueFromCurrent().map { it.id })
+  }
+
+  @Test
+  @Config(sdk = [36], qualifiers = "w360dp-h800dp-port")
+  fun `portrait share browser compacts header and action bar to maximize folder space`() {
+    val host =
+      com.example.ui.HostTarget(
+        hostAddress = "192.168.1.50",
+        displayName = "TrueNAS",
+        port = 445,
+        useGuest = true,
+      )
+    val entries =
+      (1..12).map { i ->
+        com.example.smb.SmbDirectoryItem(
+          name = "Folder $i",
+          relativePath = "Folder $i",
+          isDirectory = true,
+        )
+      }
+
+    composeTestRule.setContent {
+      NtmifyTheme(darkTheme = false) {
+        com.example.ui.screens.NasBrowserPane(
+          nasState =
+            com.example.ui.NasBrowserState(
+              activeSourceTab = SourceType.SMB,
+              selectedHost = host,
+              selectedShare = "Music",
+              entries = entries,
+              completedLoadKey = "smb:192.168.1.50:Music:",
+            ),
+          playlists = emptyList(),
+          suggestedPlaylistName = "New playlist",
+          currentFolderKey = "smb://192.168.1.50:445/Music",
+          buildEntryKey = { it.relativePath },
+          onSelectSourceTab = {},
+          onRefreshVolumes = {},
+          onOpenVolume = {},
+          onSafTreeGranted = {},
+          onSafFilesSelected = {},
+          onRescanLan = {},
+          onConnectHost = { _, _, _, _, _, _, _ -> },
+          onOpenShare = {},
+          onOpenFolder = {},
+          onNavigateToBreadcrumb = {},
+          onNavigateUp = { false },
+          onSelectTargetPlaylist = {},
+          onToggleEntrySelection = {},
+          onToggleCurrentFolderSelection = {},
+          onRemoveSelectedFolder = {},
+          onApplyNewPlaylist = {},
+          onSyncExistingPlaylist = {},
+          onCancelScan = {},
+        )
+      }
+    }
+
+    // Helper subtitle is hidden inside a share in portrait
+    composeTestRule
+      .onNodeWithText("Select folders or audio files across any locations, then save")
+      .assertDoesNotExist()
+
+    // Target and Create buttons sit side-by-side on the same row
+    val targetBounds =
+      composeTestRule.onNodeWithTag("nas_target_playlist_button").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+    val createBounds =
+      composeTestRule.onNodeWithTag("scan_folder_button").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+    assertTrue(
+      "Expected Target ($targetBounds) and Create ($createBounds) side-by-side",
+      kotlin.math.abs(targetBounds.top - createBounds.top) < 2f && targetBounds.right <= createBounds.left + 1f,
+    )
+
+    // Directory list starts well above the middle of the 800dp portrait screen
+    val listBounds =
+      composeTestRule.onNodeWithTag("nas_directory_list").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+    assertTrue(
+      "Expected folder list top (${listBounds.top}) to start high (< 240px on mdpi)",
+      listBounds.top < 240f,
+    )
+  }
 }

@@ -20,6 +20,10 @@ object PlaybackCommands {
   const val ACTION_SET_REPEAT_MODE = "com.example.playback.SET_REPEAT_MODE"
   const val ACTION_RESUME_AFTER_RECOVERY = "com.example.playback.RESUME_AFTER_RECOVERY"
   const val ACTION_STOP_ALL_UNAVAILABLE = "com.example.playback.STOP_ALL_UNAVAILABLE"
+  const val ACTION_REMOVE_CURRENT_TRACK = "com.example.playback.REMOVE_CURRENT_TRACK"
+  const val ACTION_CYCLE_PLAYLIST = "com.example.playback.CYCLE_PLAYLIST"
+  const val ACTION_SKIP_NEXT = "com.example.playback.SKIP_NEXT"
+  const val ACTION_SKIP_PREVIOUS = "com.example.playback.SKIP_PREVIOUS"
 
   const val ARG_START_INDEX = "start_index"
   const val ARG_PLAY_WHEN_READY = "play_when_ready"
@@ -37,6 +41,10 @@ object PlaybackCommands {
       SessionCommand(ACTION_SET_REPEAT_MODE, Bundle.EMPTY),
       SessionCommand(ACTION_RESUME_AFTER_RECOVERY, Bundle.EMPTY),
       SessionCommand(ACTION_STOP_ALL_UNAVAILABLE, Bundle.EMPTY),
+      SessionCommand(ACTION_REMOVE_CURRENT_TRACK, Bundle.EMPTY),
+      SessionCommand(ACTION_CYCLE_PLAYLIST, Bundle.EMPTY),
+      SessionCommand(ACTION_SKIP_NEXT, Bundle.EMPTY),
+      SessionCommand(ACTION_SKIP_PREVIOUS, Bundle.EMPTY),
     )
 }
 
@@ -183,6 +191,25 @@ class PlaybackQueueCoordinator(
 
   fun getCurrentTrack(): TrackEntity? =
     synchronized(lock) { tracks.getOrNull(currentIndex) }
+
+  fun getQueueSnapshot(): List<TrackEntity> =
+    synchronized(lock) { tracks.toList() }
+
+  /**
+   * Returns the queue ordered starting from the currently playing track so Android Auto's
+   * Now playing queue view always lands on and follows the active track without requiring
+   * manual scrolling past already-played songs.
+   */
+  fun getQueueFromCurrent(): List<TrackEntity> =
+    synchronized(lock) {
+      if (tracks.isEmpty()) return emptyList()
+      val safeIdx = currentIndex.coerceIn(0, tracks.lastIndex)
+      if (repeatMode == RepeatModePref.ALL) {
+        tracks.subList(safeIdx, tracks.size) + tracks.subList(0, safeIdx)
+      } else {
+        tracks.subList(safeIdx, tracks.size).toList()
+      }
+    }
 
   fun removeTrack(trackId: Long): Int? {
     synchronized(lock) {

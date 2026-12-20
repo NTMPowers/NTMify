@@ -11,6 +11,7 @@ import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -18,22 +19,29 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.CommandButton
+import androidx.media3.session.MediaConstants
+import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
-import androidx.media3.session.SessionResult
 import com.example.MainActivity
 import com.example.NtmifyApplication
+import com.example.R
 import com.example.data.RepeatModePref
 import com.example.source.SourceConfig
-import com.google.common.util.concurrent.Futures
-import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 
-class NtmifyPlaybackService : MediaSessionService() {
+class NtmifyPlaybackService : MediaLibraryService() {
 
-  private var mediaSession: MediaSession? = null
+  private var mediaSession: MediaLibrarySession? = null
   private var wifiLock: WifiManager.WifiLock? = null
   private val mainHandler = Handler(Looper.getMainLooper())
+  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var activeTrackRetryCount = 0
   private var lastFailedTrackId: Long? = null
   private var isMutatingWindow = false
@@ -116,6 +124,7 @@ class NtmifyPlaybackService : MediaSessionService() {
             coordinator.onTrackTransition(mediaId)
             activeTrackRetryCount = 0
             maintainRollingWindow(player, coordinator)
+            notifyAutoQueueChanged()
           } catch (_: Throwable) {
           }
         }
@@ -190,43 +199,103 @@ class NtmifyPlaybackService : MediaSessionService() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
 
-    val sessionCallback =
-      object : MediaSession.Callback {
-        override fun onConnect(
-          session: MediaSession,
-          controller: MediaSession.ControllerInfo,
-        ): MediaSession.ConnectionResult {
-          val available =
-            MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
-              .apply { PlaybackCommands.ALL_CUSTOM_COMMANDS.forEach { add(it) } }
-              .build()
-          return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-            .setAvailableSessionCommands(available)
-            .build()
-        }
+    val removeButton =
+      CommandButton.Builder(CommandButton.ICON_UNDEFINED)
+        .setCustomIconResId(R.drawable.ic_delete_auto)
+        .setDisplayName(getString(R.string.action_remove_song))
+        .setSessionCommand(SessionCommand(PlaybackCommands.ACTION_REMOVE_CURRENT_TRACK, Bundle.EMPTY))
+        .setSlots(
+          CommandButton.SLOT_FORWARD,
+          CommandButton.SLOT_FORWARD_SECONDARY,
+          CommandButton.SLOT_OVERFLOW,
+        )
+        .build()
+    val switchPlaylistButton =
+      CommandButton.Builder(CommandButton.ICON_UNDEFINED)
+        .setCustomIconResId(R.drawable.ic_playlist_auto)
+        .setDisplayName(getString(R.string.action_switch_playlist))
+        .setSessionCommand(SessionCommand(PlaybackCommands.ACTION_CYCLE_PLAYLIST, Bundle.EMPTY))
+        .setSlots(
+          CommandButton.SLOT_BACK,
+          CommandButton.SLOT_BACK_SECONDARY,
+          CommandButton.SLOT_OVERFLOW,
+        )
+        .build()
+    val autoActionButtons = listOf(removeButton, switchPlaylistButton)
 
-        override fun onCustomCommand(
-          session: MediaSession,
-          controller: MediaSession.ControllerInfo,
-          customCommand: SessionCommand,
-          args: Bundle,
-        ): ListenableFuture<SessionResult> {
-          try {
-            handleCustomCommand(player, coordinator, customCommand.customAction, args)
-          } catch (_: Throwable) {
+    val autoSessionExtras =
+      Bundle().apply {
+        putInt(
+          MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE,
+          MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+        )
+        putInt(
+          MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE,
+          MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+        )
+        putBoolean(MediaConstants.EXTRAS_KEY_SLOT_RESERVATION_SEEK_TO_PREV, false)
+        putBoolean(MediaConstants.EXTRAS_KEY_SLOT_RESERVATION_SEEK_TO_NEXT, false)
+      }
+
+    // Wrap ExoPlayer to hide seek-10s and skip buttons from Android Auto's transport row so
+    // Remove from playlist and Switch playlist appear directly alongside Play/Pause on both the
+    // small dashboard card and full player. In-app buttons and steering-wheel keys continue
+    // skipping via ACTION_SKIP_NEXT / ACTION_SKIP_PREVIOUS custom commands.
+    val sessionPlayer =
+      object : ForwardingPlayer(player) {
+        override fun getAvailableCommands(): Player.Commands =
+          super.getAvailableCommands()
+            .buildUpon()
+            .remove(Player.COMMAND_SEEK_BACK)
+            .remove(Player.COMMAND_SEEK_FORWARD)
+            .remove(Player.COMMAND_SEEK_TO_PREVIOUS)
+            .remove(Player.COMMAND_SEEK_TO_NEXT)
+            .remove(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            .remove(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            .build()
+
+        override fun isCommandAvailable(command: Int): Boolean {
+          if (
+            command == Player.COMMAND_SEEK_BACK ||
+              command == Player.COMMAND_SEEK_FORWARD ||
+              command == Player.COMMAND_SEEK_TO_PREVIOUS ||
+              command == Player.COMMAND_SEEK_TO_NEXT ||
+              command == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM ||
+              command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM
+          ) {
+            return false
           }
-          return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+          return super.isCommandAvailable(command)
         }
       }
 
+    val libraryCallback =
+      NtmifyAutoLibraryCallback(
+        app = app,
+        scope = serviceScope,
+        autoActionButtons = autoActionButtons,
+        onCustomCommandAction = { action, args ->
+          handleCustomCommand(app, player, coordinator, action, args)
+        },
+        onPrepareAutoPlayback = {
+          waitingForRecovery = false
+          mainHandler.post {
+            applyEffectiveRepeatMode(player, coordinator)
+          }
+        },
+      )
+
     mediaSession =
-      MediaSession.Builder(this, player)
+      MediaLibrarySession.Builder(this, sessionPlayer, libraryCallback)
         .setSessionActivity(openAppIntent)
-        .setCallback(sessionCallback)
+        .setSessionExtras(autoSessionExtras)
+        .setCustomLayout(autoActionButtons)
+        .setMediaButtonPreferences(autoActionButtons)
         .build()
   }
 
   private fun handleCustomCommand(
+    app: NtmifyApplication,
     player: ExoPlayer,
     coordinator: PlaybackQueueCoordinator,
     action: String,
@@ -286,6 +355,7 @@ class NtmifyPlaybackService : MediaSessionService() {
         } else {
           applyFreshWindow(player, coordinator, playWhenReady = player.playWhenReady)
         }
+        notifyAutoQueueChanged()
       }
 
       PlaybackCommands.ACTION_PLAY_INDEX -> {
@@ -307,6 +377,7 @@ class NtmifyPlaybackService : MediaSessionService() {
           player.playWhenReady = true
           player.play()
           maintainRollingWindow(player, coordinator)
+          notifyAutoQueueChanged()
         } else {
           applyFreshWindow(player, coordinator, playWhenReady = true)
         }
@@ -315,35 +386,23 @@ class NtmifyPlaybackService : MediaSessionService() {
       PlaybackCommands.ACTION_REMOVE_TRACK -> {
         val trackId = args.getLong(PlaybackCommands.ARG_TRACK_ID, -1L)
         if (trackId < 0L) return
-        val idStr = trackId.toString()
-        val wasCurrent = player.currentMediaItem?.mediaId == idStr
-        isMutatingWindow = true
-        try {
-          for (i in 0 until player.mediaItemCount) {
-            if (player.getMediaItemAt(i).mediaId == idStr) {
-              player.removeMediaItem(i)
-              break
-            }
-          }
-          if (coordinator.getAvailableCount() == 0) {
-            player.stop()
-            player.clearMediaItems()
-          } else {
-            if (wasCurrent) {
-              val newCurId = player.currentMediaItem?.mediaId?.toLongOrNull()
-              if (newCurId != null) {
-                coordinator.onTrackTransition(newCurId)
-              } else {
-                applyFreshWindow(player, coordinator, playWhenReady = player.playWhenReady)
-                return
-              }
-            }
-            applyEffectiveRepeatMode(player, coordinator)
-            maintainRollingWindowInternal(player, coordinator)
-          }
-        } finally {
-          isMutatingWindow = false
+        removeTrackIdFromPlayer(player, coordinator, trackId)
+        notifyAutoQueueChanged()
+      }
+
+      PlaybackCommands.ACTION_REMOVE_CURRENT_TRACK -> {
+        val track = coordinator.getCurrentTrack() ?: return
+        coordinator.removeTrack(track.id)
+        removeTrackIdFromPlayer(player, coordinator, track.id)
+        serviceScope.launch {
+          runCatching { app.playlistRepository.removeTrack(track) }
         }
+        notifyAutoQueueChanged()
+        mediaSession?.notifyChildrenChanged(
+          AutoLibraryIds.playlistNode(track.playlistId),
+          Int.MAX_VALUE,
+          null,
+        )
       }
 
       PlaybackCommands.ACTION_INSERT_TRACK -> {
@@ -368,6 +427,7 @@ class NtmifyPlaybackService : MediaSessionService() {
               isMutatingWindow = false
             }
           }
+          notifyAutoQueueChanged()
         }
       }
 
@@ -377,7 +437,121 @@ class NtmifyPlaybackService : MediaSessionService() {
         coordinator.setRepeatMode(mode)
         applyEffectiveRepeatMode(player, coordinator)
         maintainRollingWindow(player, coordinator)
+        notifyAutoQueueChanged()
       }
+
+      PlaybackCommands.ACTION_SKIP_NEXT -> {
+        if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
+          player.prepare()
+        }
+        if (player.hasNextMediaItem()) {
+          player.seekToNextMediaItem()
+        }
+      }
+
+      PlaybackCommands.ACTION_SKIP_PREVIOUS -> {
+        if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
+          player.prepare()
+        }
+        if (player.currentPosition > 3500L) {
+          player.seekTo(0L)
+        } else if (player.hasPreviousMediaItem()) {
+          player.seekToPreviousMediaItem()
+        } else {
+          player.seekTo(0L)
+        }
+      }
+
+      PlaybackCommands.ACTION_CYCLE_PLAYLIST -> {
+        serviceScope.launch {
+          val playlists = runCatching { app.playlistRepository.getPlaylistsOnce() }.getOrDefault(emptyList())
+          if (playlists.isEmpty()) return@launch
+          val currentPlaylistId =
+            coordinator.getCurrentTrack()?.playlistId
+              ?: app.preferencesRepository.preferences.firstOrNull()?.activePlaylistId
+          val currentIdx = playlists.indexOfFirst { it.id == currentPlaylistId }
+          val nextPlaylist =
+            if (currentIdx >= 0) playlists[(currentIdx + 1) % playlists.size]
+            else playlists.first()
+          val shuffled = runCatching {
+            app.playlistRepository.randomizeOnPlaylistStart(nextPlaylist.id)
+          }.getOrDefault(emptyList())
+          app.preferencesRepository.setActivePlaylistId(nextPlaylist.id)
+          app.hasPerformedInitialRandomize = true
+          app.sourceAvailabilityMonitor.registerTracks(shuffled)
+          mainHandler.post {
+            waitingForRecovery = false
+            coordinator.setUnavailableSourceKeys(app.sourceAvailabilityMonitor.unavailableKeys.value)
+            coordinator.setQueue(shuffled, startIndex = 0)
+            applyFreshWindow(player, coordinator, playWhenReady = true)
+            notifyChildrenChangedAll(AutoLibraryIds.PLAYLISTS_ID, playlists.size)
+          }
+        }
+      }
+    }
+  }
+
+  private fun notifyAutoQueueChanged() {
+    val count =
+      (application as NtmifyApplication)
+        .queueCoordinator
+        .getQueueFromCurrent()
+        .size
+        .coerceAtMost(AutoLibraryIds.MAX_QUEUE_CHILDREN)
+    notifyChildrenChangedAll(AutoLibraryIds.QUEUE_ID, count)
+  }
+
+  private fun notifyChildrenChangedAll(parentId: String, itemCount: Int) {
+    val session = mediaSession ?: return
+    val send = {
+      try {
+        session.connectedControllers.forEach { controller ->
+          session.notifyChildrenChanged(controller, parentId, itemCount, null)
+        }
+        session.notifyChildrenChanged(parentId, itemCount, null)
+      } catch (_: Throwable) {
+      }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      send()
+    } else {
+      mainHandler.post(send)
+    }
+  }
+
+  private fun removeTrackIdFromPlayer(
+    player: ExoPlayer,
+    coordinator: PlaybackQueueCoordinator,
+    trackId: Long,
+  ) {
+    val idStr = trackId.toString()
+    val wasCurrent = player.currentMediaItem?.mediaId == idStr
+    isMutatingWindow = true
+    try {
+      for (i in 0 until player.mediaItemCount) {
+        if (player.getMediaItemAt(i).mediaId == idStr) {
+          player.removeMediaItem(i)
+          break
+        }
+      }
+      if (coordinator.getAvailableCount() == 0) {
+        player.stop()
+        player.clearMediaItems()
+      } else {
+        if (wasCurrent) {
+          val newCurId = player.currentMediaItem?.mediaId?.toLongOrNull()
+          if (newCurId != null) {
+            coordinator.onTrackTransition(newCurId)
+          } else {
+            applyFreshWindow(player, coordinator, playWhenReady = player.playWhenReady)
+            return
+          }
+        }
+        applyEffectiveRepeatMode(player, coordinator)
+        maintainRollingWindowInternal(player, coordinator)
+      }
+    } finally {
+      isMutatingWindow = false
     }
   }
 
@@ -406,6 +580,7 @@ class NtmifyPlaybackService : MediaSessionService() {
     } finally {
       isMutatingWindow = false
     }
+    notifyAutoQueueChanged()
   }
 
   private fun applyEffectiveRepeatMode(player: ExoPlayer, coordinator: PlaybackQueueCoordinator) {
@@ -514,7 +689,7 @@ class NtmifyPlaybackService : MediaSessionService() {
     }
   }
 
-  override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
+  override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
     mediaSession
 
   override fun onTaskRemoved(rootIntent: Intent?) {
@@ -540,6 +715,7 @@ class NtmifyPlaybackService : MediaSessionService() {
   }
 
   override fun onDestroy() {
+    serviceScope.cancel()
     mainHandler.removeCallbacksAndMessages(null)
     updateWifiLock(false)
     mediaSession?.run {
