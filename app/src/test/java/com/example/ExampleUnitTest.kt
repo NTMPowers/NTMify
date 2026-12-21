@@ -94,6 +94,7 @@ class ExampleUnitTest {
 
     assertEquals(2, result.uniqueTracks.size)
     assertEquals(1, result.duplicatesSkipped)
+    assertEquals(listOf("01_song.mp3"), result.droppedDuplicates.map { it.fileName })
     assertTrue(result.uniqueTracks.any { it.fileName == "m83_midnight.flac" })
   }
 
@@ -122,6 +123,24 @@ class ExampleUnitTest {
     assertEquals(1, result.uniqueTracks.size)
     assertEquals(1, result.duplicatesSkipped)
     assertEquals("04_sunset_drive.flac", result.uniqueTracks.first().fileName)
+    assertEquals(listOf("01 - Sunset Drive.mp3"), result.droppedDuplicates.map { it.fileName })
+  }
+
+  @Test
+  fun deduplicator_entityKeyMatchesCandidateKey() {
+    val cand = candidate("01_song.mp3", "Midnight City", "M83")
+    val entity =
+      track(id = 1L, order = 0).copy(
+        fileName = cand.fileName,
+        title = cand.title,
+        artist = cand.artist,
+        hasTagTitle = cand.hasTagTitle,
+        hasTagArtist = cand.hasTagArtist,
+      )
+    assertEquals(
+      TrackDeduplicator.buildDedupeKey(cand),
+      TrackDeduplicator.buildDedupeKey(entity),
+    )
   }
 
   @Test

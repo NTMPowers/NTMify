@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -8,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -29,6 +33,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -51,8 +56,12 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.PlaylistSummary
@@ -404,6 +413,7 @@ private fun PlaylistCard(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Row(
+          modifier = Modifier.weight(1f),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -413,14 +423,30 @@ private fun PlaylistCard(
             tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(16.dp),
           )
+          val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+          val trackLabel =
+            remember(playlist.trackCount, playlist.duplicateCount, mutedColor) {
+              buildAnnotatedString {
+                append("${playlist.trackCount} ${if (playlist.trackCount == 1) "track" else "tracks"}")
+                if (playlist.duplicateCount > 0) {
+                  val dupNoun = if (playlist.duplicateCount == 1) "duplicate" else "duplicates"
+                  withStyle(SpanStyle(color = mutedColor)) {
+                    append(" (${playlist.duplicateCount} $dupNoun)")
+                  }
+                }
+              }
+            }
           Text(
-            text = "${playlist.trackCount} ${if (playlist.trackCount == 1) "track" else "tracks"}",
+            text = trackLabel,
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
         }
 
         if (isActive) {
+          Spacer(Modifier.width(8.dp))
           Surface(
             shape = RoundedCornerShape(16.dp),
             color = MaterialTheme.colorScheme.primaryContainer,
@@ -447,64 +473,95 @@ private fun PlaylistCard(
         }
       }
 
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-        verticalAlignment = Alignment.CenterVertically,
+      // Fixed 48.dp slot so the card height never jumps when switching between actions and progress.
+      Box(
+        modifier = Modifier.fillMaxWidth().height(48.dp),
+        contentAlignment = Alignment.Center,
       ) {
-        if (isBusy) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.weight(1f),
-          ) {
-            CircularProgressIndicator(
-              strokeWidth = 2.dp,
-              modifier = Modifier.size(16.dp),
-            )
-            Text(
-              text = busyLabel.orEmpty(),
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.primary,
-              maxLines = 1,
-            )
+        Crossfade(
+          targetState = isBusy,
+          animationSpec = tween(durationMillis = 180),
+          label = "playlist_card_action_slot",
+        ) { busy ->
+          if (busy) {
+            Box(
+              modifier =
+                Modifier
+                  .fillMaxSize()
+                  .clip(RoundedCornerShape(12.dp))
+                  .testTag("playlist_busy_status_${playlist.id}"),
+            ) {
+              Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                modifier = Modifier.fillMaxSize(),
+              ) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(12.dp),
+                  modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
+                ) {
+                  CircularProgressIndicator(
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp),
+                  )
+                  Text(
+                    text = busyLabel.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              }
+              LinearProgressIndicator(
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                modifier =
+                  Modifier.fillMaxWidth().height(2.dp).align(Alignment.BottomCenter),
+              )
+            }
+          } else {
+            Row(
+              modifier = Modifier.fillMaxSize(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              TextButton(
+                onClick = onRescan,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier =
+                  Modifier.height(48.dp)
+                    .tvFocusRing(RoundedCornerShape(24.dp))
+                    .testTag("rescan_playlist_${playlist.id}"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Refresh,
+                  contentDescription = null,
+                  modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Rescan", maxLines = 1)
+              }
+              TextButton(
+                onClick = onPrune,
+                enabled = playlist.trackCount > 0,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier =
+                  Modifier.height(48.dp)
+                    .tvFocusRing(RoundedCornerShape(24.dp))
+                    .testTag("prune_playlist_${playlist.id}"),
+              ) {
+                Icon(
+                  painter = painterResource(R.drawable.ic_prune),
+                  contentDescription = null,
+                  modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Prune", maxLines = 1)
+              }
+            }
           }
-        } else {
-          Spacer(Modifier.weight(1f))
-        }
-        TextButton(
-          onClick = onRescan,
-          enabled = !isBusy,
-          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-          modifier =
-            Modifier.heightIn(min = 48.dp)
-              .tvFocusRing(RoundedCornerShape(24.dp))
-              .testTag("rescan_playlist_${playlist.id}"),
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.Refresh,
-            contentDescription = null,
-            modifier = Modifier.size(18.dp),
-          )
-          Spacer(Modifier.width(6.dp))
-          Text("Rescan", maxLines = 1)
-        }
-        TextButton(
-          onClick = onPrune,
-          enabled = !isBusy && playlist.trackCount > 0,
-          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-          modifier =
-            Modifier.heightIn(min = 48.dp)
-              .tvFocusRing(RoundedCornerShape(24.dp))
-              .testTag("prune_playlist_${playlist.id}"),
-        ) {
-          Icon(
-            painter = painterResource(R.drawable.ic_prune),
-            contentDescription = null,
-            modifier = Modifier.size(18.dp),
-          )
-          Spacer(Modifier.width(6.dp))
-          Text("Prune", maxLines = 1)
         }
       }
     }

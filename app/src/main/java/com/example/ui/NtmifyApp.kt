@@ -43,6 +43,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
@@ -119,21 +120,16 @@ fun NtmifyApp(
 
   var osdNoticeText by remember { mutableStateOf<String?>(null) }
   var osdNoticeSeq by remember { mutableIntStateOf(0) }
+  var undoOsdTrack by remember { mutableStateOf<com.example.data.TrackEntity?>(null) }
+  var undoOsdSeq by remember { mutableIntStateOf(0) }
 
   LaunchedEffect(events) {
     events.collect { event ->
       when (event) {
         is UiEvent.TrackRemoved -> {
-          val result =
-            snackbarHostState.showSnackbar(
-              message = "Removed \"${event.track.title}\"",
-              actionLabel = "Undo",
-              withDismissAction = true,
-              duration = SnackbarDuration.Short,
-            )
-          if (result == SnackbarResult.ActionPerformed) {
-            viewModel.undoLastRemove()
-          }
+          osdNoticeText = null
+          undoOsdTrack = event.track
+          undoOsdSeq++
         }
         is UiEvent.Message -> {
           snackbarHostState.showSnackbar(
@@ -142,6 +138,7 @@ fun NtmifyApp(
           )
         }
         is UiEvent.OsdNotice -> {
+          undoOsdTrack = null
           osdNoticeText = event.text
           osdNoticeSeq++
         }
@@ -153,6 +150,13 @@ fun NtmifyApp(
     if (osdNoticeSeq > 0) {
       delay(3_200L)
       osdNoticeText = null
+    }
+  }
+
+  LaunchedEffect(undoOsdSeq) {
+    if (undoOsdSeq > 0) {
+      delay(4_000L)
+      undoOsdTrack = null
     }
   }
 
@@ -651,7 +655,13 @@ fun NtmifyApp(
         }
         }
         }
-        val bottomOsdMessage = if (showExitConfirm) "Press back again to exit" else osdNoticeText
+        val activeUndoTrack = if (showExitConfirm) null else undoOsdTrack
+        val bottomOsdMessage =
+          when {
+            showExitConfirm -> "Press back again to exit"
+            activeUndoTrack != null -> "Removed \"${activeUndoTrack.title}\""
+            else -> osdNoticeText
+          }
         AnimatedVisibility(
           visible = bottomOsdMessage != null,
           enter = fadeIn(),
@@ -671,16 +681,54 @@ fun NtmifyApp(
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             modifier =
               Modifier.testTag(
-                if (showExitConfirm) "tv_exit_confirm_dialog" else "bottom_osd_notice"
+                when {
+                  showExitConfirm -> "tv_exit_confirm_dialog"
+                  activeUndoTrack != null -> "undo_osd_notice"
+                  else -> "bottom_osd_notice"
+                }
               ),
           ) {
-            Text(
-              text = bottomOsdMessage.orEmpty(),
-              style = MaterialTheme.typography.titleMedium,
-              color = MaterialTheme.colorScheme.onSurface,
-              textAlign = TextAlign.Center,
-              modifier = Modifier.padding(horizontal = 24.dp, vertical = 14.dp),
-            )
+            if (activeUndoTrack != null) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+              ) {
+                Text(
+                  text = bottomOsdMessage.orEmpty(),
+                  style = MaterialTheme.typography.titleMedium,
+                  color = MaterialTheme.colorScheme.onSurface,
+                  maxLines = 1,
+                  overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f, fill = false),
+                )
+                TextButton(
+                  onClick = {
+                    undoOsdTrack = null
+                    viewModel.undoLastRemove()
+                  },
+                  modifier =
+                    Modifier.height(48.dp)
+                      .tvFocusRing(RoundedCornerShape(24.dp))
+                      .testTag("undo_remove_button"),
+                ) {
+                  Text(
+                    text = "Undo",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                  )
+                }
+              }
+            } else {
+              Text(
+                text = bottomOsdMessage.orEmpty(),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 14.dp),
+              )
+            }
           }
         }
         }

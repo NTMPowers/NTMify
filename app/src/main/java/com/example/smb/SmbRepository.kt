@@ -102,6 +102,8 @@ data class DiffScanResult(
   val newCandidates: List<ScannedTrackCandidate> = emptyList(),
   val missingTrackIds: Set<Long> = emptySet(),
   val listedFolderKeys: Set<String> = emptySet(),
+  val skippedDuplicateKeys: Set<String> = emptySet(),
+  val confirmedManualExcludedKeys: Set<String> = emptySet(),
 )
 
 class SmbRepository(private val context: Context) {
@@ -603,13 +605,18 @@ class SmbRepository(private val context: Context) {
     existingTracks: List<TrackEntity>,
     excludedFileKeys: Set<String>,
     maxConcurrency: Int = 2,
+    legacyExcludedKeysToClassify: Set<String> = emptySet(),
+    onProgress: (newFound: Int, missingFound: Int) -> Unit = { _, _ -> },
   ): DiffScanResult =
     withContext(Dispatchers.IO) {
       val smbTargets = targets.filter { it.sourceType == SourceType.SMB }
       if (smbTargets.isEmpty()) return@withContext DiffScanResult()
 
       val existingFileKeys = existingTracks.mapTo(HashSet()) { PlaylistRepository.buildTrackFileKey(it) }
-      val newCandidates = Collections.synchronizedList(mutableListOf<ScannedTrackCandidate>())
+      val knownDedupeKeys = existingTracks.mapTo(HashSet()) { TrackDeduplicator.buildDedupeKey(it) }
+      val skippedDuplicateKeys = HashSet<String>()
+      val confirmedManualExcludedKeys = HashSet<String>()
+      val newCandidates = mutableListOf<ScannedTrackCandidate>()
       val missingTrackIds = HashSet<Long>()
       val listedFolderKeys = HashSet<String>()
       val scanSemaphore = Semaphore(permits = maxConcurrency.coerceIn(1, 3))
@@ -677,7 +684,8 @@ class SmbRepository(private val context: Context) {
                       try {
                         val info = share.getFileInformation(normFile).standardInformation
                         listedFolderKeys.add(folderKey)
-                        if (fileKey !in existingFileKeys && fileKey !in excludedFileKeys) {
+                        val needsLegacyClassify = fileKey in legacyExcludedKeysToClassify
+                        if (fileKey !in existingFileKeys && (fileKey !in excludedFileKeys || needsLegacyClassify)) {
                           val parentDir = normFile.substringBeforeLast('\\', "")
                           val stem = normFile.substringAfterLast('\\').substringBeforeLast('.')
                           val sidecarCandidate =
@@ -696,7 +704,20 @@ class SmbRepository(private val context: Context) {
                               fallbackHost = target.fallbackHost,
                               isSingleFile = true,
                             )
-                          newCandidates.add(candidate)
+                          val dedupeKey = TrackDeduplicator.buildDedupeKey(candidate)
+                          if (needsLegacyClassify) {
+                            if (dedupeKey in knownDedupeKeys) {
+                              skippedDuplicateKeys.add(fileKey)
+                            } else {
+                              confirmedManualExcludedKeys.add(fileKey)
+                            }
+                          } else if (dedupeKey in knownDedupeKeys) {
+                            skippedDuplicateKeys.add(fileKey)
+                          } else {
+                            knownDedupeKeys.add(dedupeKey)
+                            newCandidates.add(candidate)
+                            onProgress(newCandidates.size, missingTrackIds.size)
+                          }
                         }
                       } catch (ce: CancellationException) {
                         throw ce
@@ -704,6 +725,7 @@ class SmbRepository(private val context: Context) {
                         if (isSmbNotFound(t)) {
                           listedFolderKeys.add(folderKey)
                           existingByFolder[folderKey]?.forEach { missingTrackIds.add(it.id) }
+                          onProgress(newCandidates.size, missingTrackIds.size)
                         }
                       }
                       continue
@@ -758,7 +780,10 @@ class SmbRepository(private val context: Context) {
                               relativePath = childPath,
                             )
                           seenFileKeys.add(fileKey)
-                          if (fileKey !in existingFileKeys && fileKey !in excludedFileKeys) {
+                          if (
+                            fileKey !in existingFileKeys &&
+                              (fileKey !in excludedFileKeys || fileKey in legacyExcludedKeysToClassify)
+                          ) {
                             newAudioEntries.add(childPath to entry.endOfFile)
                           }
                         } else if (name.lowercase(Locale.ROOT).endsWith(".lrc")) {
@@ -802,16 +827,36 @@ class SmbRepository(private val context: Context) {
                               }
                               .awaitAll()
                           }
-                        newCandidates.addAll(folderCandidates)
+                        for (candidate in folderCandidates) {
+                          val fileKey = PlaylistRepository.buildTrackFileKey(candidate)
+                          val dedupeKey = TrackDeduplicator.buildDedupeKey(candidate)
+                          if (fileKey in legacyExcludedKeysToClassify) {
+                            if (dedupeKey in knownDedupeKeys) {
+                              skippedDuplicateKeys.add(fileKey)
+                            } else {
+                              confirmedManualExcludedKeys.add(fileKey)
+                            }
+                          } else if (dedupeKey in knownDedupeKeys) {
+                            skippedDuplicateKeys.add(fileKey)
+                          } else {
+                            knownDedupeKeys.add(dedupeKey)
+                            newCandidates.add(candidate)
+                          }
+                        }
+                        onProgress(newCandidates.size, missingTrackIds.size)
                       }
                     }
 
                     if (rootListed && fullyListed) {
                       listedFolderKeys.add(folderKey)
+                      val prevMissing = missingTrackIds.size
                       existingByFolder[folderKey]?.forEach { track ->
                         if (PlaylistRepository.buildTrackFileKey(track) !in seenFileKeys) {
                           missingTrackIds.add(track.id)
                         }
+                      }
+                      if (missingTrackIds.size != prevMissing) {
+                        onProgress(newCandidates.size, missingTrackIds.size)
                       }
                     }
                   }
@@ -823,9 +868,11 @@ class SmbRepository(private val context: Context) {
       }
 
       DiffScanResult(
-        newCandidates = newCandidates.toList(),
+        newCandidates = newCandidates,
         missingTrackIds = missingTrackIds,
         listedFolderKeys = listedFolderKeys,
+        skippedDuplicateKeys = skippedDuplicateKeys,
+        confirmedManualExcludedKeys = confirmedManualExcludedKeys,
       )
     }
 
@@ -834,11 +881,16 @@ class SmbRepository(private val context: Context) {
    * - if a host/share is offline, refuses auth, or times out -> ALL tracks on it are marked removable
    * - if a share responds -> lists each parent folder once and marks missing files or errored folders
    */
-  suspend fun findOfflineOrMissingSmbTrackIds(tracks: List<TrackEntity>): Set<Long> =
+  suspend fun findOfflineOrMissingSmbTrackIds(
+    tracks: List<TrackEntity>,
+    onProgress: (checked: Int, total: Int, offlineFound: Int) -> Unit = { _, _, _ -> },
+  ): Set<Long> =
     withContext(Dispatchers.IO) {
       val smbTracks = tracks.filter { it.parsedSourceType == SourceType.SMB }
       if (smbTracks.isEmpty()) return@withContext emptySet()
 
+      val total = smbTracks.size
+      var checked = 0
       val offlineIds = HashSet<Long>()
       createClient().use { client ->
         val byHostPort = smbTracks.groupBy { it.host to it.port }
@@ -856,6 +908,8 @@ class SmbRepository(private val context: Context) {
               throw ce
             } catch (_: Throwable) {
               hostTracks.forEach { offlineIds.add(it.id) }
+              checked += hostTracks.size
+              onProgress(checked, total, offlineIds.size)
               continue
             }
 
@@ -867,6 +921,8 @@ class SmbRepository(private val context: Context) {
                 throw ce
               } catch (_: Throwable) {
                 hostTracks.forEach { offlineIds.add(it.id) }
+                checked += hostTracks.size
+                onProgress(checked, total, offlineIds.size)
                 return@use
               }
 
@@ -884,6 +940,8 @@ class SmbRepository(private val context: Context) {
                   }
                 if (diskShare == null) {
                   shareTracks.forEach { offlineIds.add(it.id) }
+                  checked += shareTracks.size
+                  onProgress(checked, total, offlineIds.size)
                   continue
                 }
 
@@ -919,6 +977,8 @@ class SmbRepository(private val context: Context) {
                         }
                       }
                     }
+                    checked += dirTracks.size
+                    onProgress(checked, total, offlineIds.size)
                   }
                 }
               }

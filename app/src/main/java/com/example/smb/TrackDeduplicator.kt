@@ -29,6 +29,7 @@ data class ScannedTrackCandidate(
 data class DeduplicationResult(
   val uniqueTracks: List<ScannedTrackCandidate>,
   val duplicatesSkipped: Int,
+  val droppedDuplicates: List<ScannedTrackCandidate> = emptyList(),
 )
 
 object TrackDeduplicator {
@@ -38,10 +39,11 @@ object TrackDeduplicator {
   private val punctuationRegex = Regex("[^\\p{L}\\p{N}\\s]")
 
   fun deduplicate(candidates: List<ScannedTrackCandidate>): DeduplicationResult {
-    if (candidates.isEmpty()) return DeduplicationResult(emptyList(), 0)
+    if (candidates.isEmpty()) return DeduplicationResult(emptyList(), 0, emptyList())
 
     val orderedKeys = mutableListOf<String>()
     val bestByKey = linkedMapOf<String, ScannedTrackCandidate>()
+    val dropped = mutableListOf<ScannedTrackCandidate>()
     var skipped = 0
 
     for (candidate in candidates) {
@@ -53,7 +55,10 @@ object TrackDeduplicator {
       } else {
         skipped++
         if (qualityScore(candidate) > qualityScore(existing)) {
+          dropped.add(existing)
           bestByKey[key] = candidate
+        } else {
+          dropped.add(candidate)
         }
       }
     }
@@ -61,16 +66,41 @@ object TrackDeduplicator {
     return DeduplicationResult(
       uniqueTracks = orderedKeys.mapNotNull { bestByKey[it] },
       duplicatesSkipped = skipped,
+      droppedDuplicates = dropped,
     )
   }
 
-  fun buildDedupeKey(track: ScannedTrackCandidate): String {
-    val normTitle = normalize(track.title)
-    val normArtist = normalize(track.artist)
-    return if (track.hasTagTitle && track.hasTagArtist && normTitle.isNotEmpty() && normArtist.isNotEmpty()) {
+  fun buildDedupeKey(track: ScannedTrackCandidate): String =
+    buildDedupeKey(
+      title = track.title,
+      artist = track.artist,
+      fileName = track.fileName,
+      hasTagTitle = track.hasTagTitle,
+      hasTagArtist = track.hasTagArtist,
+    )
+
+  fun buildDedupeKey(track: com.example.data.TrackEntity): String =
+    buildDedupeKey(
+      title = track.title,
+      artist = track.artist,
+      fileName = track.fileName,
+      hasTagTitle = track.hasTagTitle,
+      hasTagArtist = track.hasTagArtist,
+    )
+
+  private fun buildDedupeKey(
+    title: String,
+    artist: String,
+    fileName: String,
+    hasTagTitle: Boolean,
+    hasTagArtist: Boolean,
+  ): String {
+    val normTitle = normalize(title)
+    val normArtist = normalize(artist)
+    return if (hasTagTitle && hasTagArtist && normTitle.isNotEmpty() && normArtist.isNotEmpty()) {
       "tag:$normTitle|$normArtist"
     } else {
-      val baseName = track.fileName.substringBeforeLast('.')
+      val baseName = fileName.substringBeforeLast('.')
       val cleanedName = normalize(leadingTrackNumRegex.replace(baseName, ""))
       "file:${cleanedName.ifEmpty { normalize(baseName) }}"
     }

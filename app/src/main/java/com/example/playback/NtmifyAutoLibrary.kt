@@ -441,15 +441,20 @@ class NtmifyAutoLibraryCallback(
       when {
         shufflePlaylistId != null || browsePlaylistId != null -> {
           val targetPlaylistId = shufflePlaylistId ?: browsePlaylistId!!
+          val playlistName = app.playlistRepository.getPlaylistOnce(targetPlaylistId)?.name.orEmpty()
           val shuffled = app.playlistRepository.randomizeOnPlaylistStart(targetPlaylistId)
           app.preferencesRepository.setActivePlaylistId(targetPlaylistId)
           app.hasPerformedInitialRandomize = true
           app.sourceAvailabilityMonitor.registerTracks(shuffled)
+          app.queueCoordinator.setPlaylistName(playlistName)
           app.queueCoordinator.setUnavailableSourceKeys(app.sourceAvailabilityMonitor.unavailableKeys.value)
           app.queueCoordinator.setQueue(shuffled, startIndex = 0)
           onPrepareAutoPlayback()
           val window = app.queueCoordinator.buildRollingWindow()
-          windowItems = window.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) }
+          windowItems =
+            window.items.map {
+              it.toLightweightMediaItem(app.queueCoordinator::resolveUri, playlistName)
+            }
           targetOffset = window.currentOffset
         }
 
@@ -457,20 +462,27 @@ class NtmifyAutoLibraryCallback(
           val (playlistId, trackId) = trackRef
           val currentQueue = app.queueCoordinator.getQueueSnapshot()
           val queueIdx = currentQueue.indexOfFirst { it.id == trackId }
+          val playlistName: String
           if (queueIdx >= 0) {
+            playlistName = app.queueCoordinator.getPlaylistName()
             app.queueCoordinator.setCurrentIndex(queueIdx)
           } else {
+            playlistName = app.playlistRepository.getPlaylistOnce(playlistId)?.name.orEmpty()
             val tracks = app.playlistRepository.getTracksOnce(playlistId)
             val idx = tracks.indexOfFirst { it.id == trackId }.coerceAtLeast(0)
             app.preferencesRepository.setActivePlaylistId(playlistId)
             app.hasPerformedInitialRandomize = true
             app.sourceAvailabilityMonitor.registerTracks(tracks)
+            app.queueCoordinator.setPlaylistName(playlistName)
             app.queueCoordinator.setUnavailableSourceKeys(app.sourceAvailabilityMonitor.unavailableKeys.value)
             app.queueCoordinator.setQueue(tracks, startIndex = idx)
           }
           onPrepareAutoPlayback()
           val window = app.queueCoordinator.buildRollingWindow()
-          windowItems = window.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) }
+          windowItems =
+            window.items.map {
+              it.toLightweightMediaItem(app.queueCoordinator::resolveUri, playlistName)
+            }
           targetOffset = window.currentOffset
         }
 
@@ -480,9 +492,13 @@ class NtmifyAutoLibraryCallback(
           if (queueIdx >= 0) {
             app.queueCoordinator.setCurrentIndex(queueIdx)
           }
+          val playlistName = app.queueCoordinator.getPlaylistName()
           onPrepareAutoPlayback()
           val window = app.queueCoordinator.buildRollingWindow()
-          windowItems = window.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) }
+          windowItems =
+            window.items.map {
+              it.toLightweightMediaItem(app.queueCoordinator::resolveUri, playlistName)
+            }
           targetOffset = window.currentOffset
         }
 
@@ -503,12 +519,13 @@ class NtmifyAutoLibraryCallback(
     controller: MediaSession.ControllerInfo,
     mediaItems: List<MediaItem>,
   ): ListenableFuture<List<MediaItem>> {
+    val playlistName = app.queueCoordinator.getPlaylistName()
     val resolved =
       mediaItems.map { item ->
         val trackRef = AutoLibraryIds.parseTrackNode(item.mediaId)
         val trackId = trackRef?.second ?: item.mediaId.toLongOrNull()
         val track = app.queueCoordinator.getTrackById(trackId)
-        track?.toLightweightMediaItem(app.queueCoordinator::resolveUri) ?: item
+        track?.toLightweightMediaItem(app.queueCoordinator::resolveUri, playlistName) ?: item
       }
     return Futures.immediateFuture(resolved)
   }
@@ -521,9 +538,12 @@ class NtmifyAutoLibraryCallback(
     scope.launch(Dispatchers.IO) {
       val currentWindow = app.queueCoordinator.buildRollingWindow()
       if (currentWindow.items.isNotEmpty()) {
+        val currentName = app.queueCoordinator.getPlaylistName()
         future.set(
           MediaSession.MediaItemsWithStartPosition(
-            currentWindow.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) },
+            currentWindow.items.map {
+              it.toLightweightMediaItem(app.queueCoordinator::resolveUri, currentName)
+            },
             currentWindow.currentOffset,
             0L,
           )
@@ -533,25 +553,28 @@ class NtmifyAutoLibraryCallback(
 
       val playlists = app.playlistRepository.getPlaylistsOnce()
       val prefs = app.preferencesRepository.preferences.firstOrNull()
-      val targetPlaylistId =
-        prefs?.activePlaylistId?.takeIf { savedId -> playlists.any { it.id == savedId } }
-          ?: playlists.firstOrNull()?.id
+      val targetPlaylist =
+        prefs?.activePlaylistId?.let { savedId -> playlists.firstOrNull { it.id == savedId } }
+          ?: playlists.firstOrNull()
 
-      if (targetPlaylistId == null) {
+      if (targetPlaylist == null) {
         future.set(MediaSession.MediaItemsWithStartPosition(emptyList(), 0, 0L))
         return@launch
       }
 
-      val shuffled = app.playlistRepository.randomizeOnPlaylistStart(targetPlaylistId)
+      val shuffled = app.playlistRepository.randomizeOnPlaylistStart(targetPlaylist.id)
       app.hasPerformedInitialRandomize = true
       app.sourceAvailabilityMonitor.registerTracks(shuffled)
+      app.queueCoordinator.setPlaylistName(targetPlaylist.name)
       app.queueCoordinator.setUnavailableSourceKeys(app.sourceAvailabilityMonitor.unavailableKeys.value)
       app.queueCoordinator.setQueue(shuffled, startIndex = 0)
       onPrepareAutoPlayback()
       val window = app.queueCoordinator.buildRollingWindow()
       future.set(
         MediaSession.MediaItemsWithStartPosition(
-          window.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) },
+          window.items.map {
+            it.toLightweightMediaItem(app.queueCoordinator::resolveUri, targetPlaylist.name)
+          },
           window.currentOffset,
           0L,
         )

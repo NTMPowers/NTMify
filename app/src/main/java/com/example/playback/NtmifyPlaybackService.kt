@@ -481,6 +481,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
           app.sourceAvailabilityMonitor.registerTracks(shuffled)
           mainHandler.post {
             waitingForRecovery = false
+            coordinator.setPlaylistName(nextPlaylist.name)
             coordinator.setUnavailableSourceKeys(app.sourceAvailabilityMonitor.unavailableKeys.value)
             coordinator.setQueue(shuffled, startIndex = 0)
             applyFreshWindow(player, coordinator, playWhenReady = true)
@@ -568,7 +569,9 @@ class NtmifyPlaybackService : MediaLibraryService() {
         player.clearMediaItems()
         return
       }
-      val mediaItems = window.items.map { it.toLightweightMediaItem(coordinator::resolveUri) }
+      val playlistName = coordinator.getPlaylistName()
+      val mediaItems =
+        window.items.map { it.toLightweightMediaItem(coordinator::resolveUri, playlistName) }
       player.setMediaItems(mediaItems, window.currentOffset, 0L)
       player.shuffleModeEnabled = false
       applyEffectiveRepeatMode(player, coordinator)
@@ -628,11 +631,12 @@ class NtmifyPlaybackService : MediaLibraryService() {
         if (curIdx > 0) {
           player.removeMediaItems(0, curIdx)
         }
+        val playlistName = coordinator.getPlaylistName()
         if (before.isNotEmpty()) {
-          player.addMediaItems(0, before.map { it.toLightweightMediaItem(coordinator::resolveUri) })
+          player.addMediaItems(0, before.map { it.toLightweightMediaItem(coordinator::resolveUri, playlistName) })
         }
         if (after.isNotEmpty()) {
-          player.addMediaItems(after.map { it.toLightweightMediaItem(coordinator::resolveUri) })
+          player.addMediaItems(after.map { it.toLightweightMediaItem(coordinator::resolveUri, playlistName) })
         }
       }
       return
@@ -643,6 +647,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
       player.removeMediaItems(0, removeCount)
     }
 
+    val playlistName = coordinator.getPlaylistName()
     var currentIdxNow = player.currentMediaItemIndex
     if (currentIdxNow < PlaybackQueueCoordinator.WINDOW_PREV_COUNT) {
       val toPrepend = mutableListOf<MediaItem>()
@@ -650,7 +655,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
       while (currentIdxNow + toPrepend.size < PlaybackQueueCoordinator.WINDOW_PREV_COUNT) {
         val prev = coordinator.previousBeforeTrackId(firstId) ?: break
         if (prev.id == player.currentMediaItem?.mediaId?.toLongOrNull()) break
-        toPrepend.add(0, prev.toLightweightMediaItem(coordinator::resolveUri))
+        toPrepend.add(0, prev.toLightweightMediaItem(coordinator::resolveUri, playlistName))
         firstId = prev.id
       }
       if (toPrepend.isNotEmpty()) {
@@ -668,7 +673,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
       for (i in 0 until needed) {
         val next = coordinator.nextAfterTrackId(lastId) ?: break
         if (next.id == activeId) break
-        toAppend.add(next.toLightweightMediaItem(coordinator::resolveUri))
+        toAppend.add(next.toLightweightMediaItem(coordinator::resolveUri, playlistName))
         lastId = next.id
       }
       if (toAppend.isNotEmpty()) {

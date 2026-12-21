@@ -55,6 +55,7 @@ class PlaylistRepository(private val dao: PlaylistDao) {
     scannedTracks: List<ScannedTrackCandidate>,
     duplicatesSkipped: Int,
     folders: List<FolderScanTarget> = emptyList(),
+    droppedDuplicateKeys: Set<String> = emptySet(),
   ): CreatedPlaylistReport {
     val playlistId =
       dao.insertPlaylist(
@@ -117,6 +118,17 @@ class PlaylistRepository(private val dao: PlaylistDao) {
 
     val shuffled = QueueRandomizer.shuffleAll(initialEntities)
     dao.insertTracks(shuffled)
+    if (droppedDuplicateKeys.isNotEmpty()) {
+      dao.insertExcludedTracks(
+        droppedDuplicateKeys.map {
+          ExcludedTrackEntity(
+            playlistId = playlistId,
+            trackKey = it,
+            reason = ExcludedTrackEntity.REASON_DUPLICATE,
+          )
+        }
+      )
+    }
 
     return CreatedPlaylistReport(
       playlistId = playlistId,
@@ -130,38 +142,14 @@ class PlaylistRepository(private val dao: PlaylistDao) {
     scannedTracks: List<ScannedTrackCandidate>,
     scanDuplicatesSkipped: Int,
     addedFolders: List<FolderScanTarget> = emptyList(),
+    droppedDuplicateKeys: Set<String> = emptySet(),
   ): CreatedPlaylistReport {
     val playlist = dao.getPlaylist(playlistId)
       ?: error("Playlist not found")
     val existing = dao.getTracks(playlistId)
 
-    val existingKeys =
-      existing.mapTo(HashSet()) { track ->
-        TrackDeduplicator.buildDedupeKey(
-          ScannedTrackCandidate(
-            smbUri = track.smbUri,
-            host = track.host,
-            port = track.port,
-            shareName = track.shareName,
-            relativePath = track.relativePath,
-            fileName = track.fileName,
-            title = track.title,
-            artist = track.artist,
-            album = track.album,
-            hasTagTitle = track.hasTagTitle,
-            hasTagArtist = track.hasTagArtist,
-            durationMs = track.durationMs,
-            fileSizeBytes = track.fileSizeBytes,
-            artworkPath = track.artworkPath,
-            sourceFolderKey = track.sourceFolderKey,
-            lyricsPath = track.lyricsPath,
-            sourceType = track.parsedSourceType,
-            sourceId = track.sourceId,
-            fallbackHost = track.fallbackHost,
-            isSingleFile = track.isSingleFile,
-          )
-        )
-      }
+    val existingKeys = existing.mapTo(HashSet()) { TrackDeduplicator.buildDedupeKey(it) }
+    val excludedDuplicateKeys = droppedDuplicateKeys.toMutableSet()
 
     var extraDuplicates = 0
     val filtered =
@@ -169,6 +157,7 @@ class PlaylistRepository(private val dao: PlaylistDao) {
         val key = TrackDeduplicator.buildDedupeKey(candidate)
         if (key in existingKeys) {
           extraDuplicates++
+          excludedDuplicateKeys.add(buildTrackFileKey(candidate))
           false
         } else {
           existingKeys.add(key)
@@ -246,6 +235,18 @@ class PlaylistRepository(private val dao: PlaylistDao) {
         val shuffled = QueueRandomizer.shuffleAll(all)
         dao.updatePlayOrders(shuffled.map { it.id to it.playOrder })
       }
+    }
+
+    if (excludedDuplicateKeys.isNotEmpty()) {
+      dao.insertExcludedTracks(
+        excludedDuplicateKeys.map {
+          ExcludedTrackEntity(
+            playlistId = playlistId,
+            trackKey = it,
+            reason = ExcludedTrackEntity.REASON_DUPLICATE,
+          )
+        }
+      )
     }
 
     return CreatedPlaylistReport(
@@ -333,6 +334,7 @@ class PlaylistRepository(private val dao: PlaylistDao) {
       ExcludedTrackEntity(
         playlistId = track.playlistId,
         trackKey = buildTrackFileKey(track),
+        reason = ExcludedTrackEntity.REASON_MANUAL,
       )
     )
   }
@@ -344,6 +346,9 @@ class PlaylistRepository(private val dao: PlaylistDao) {
 
   suspend fun getExcludedTrackKeys(playlistId: Long): Set<String> =
     dao.getExcludedTrackKeys(playlistId).toHashSet()
+
+  suspend fun getLegacyExcludedTrackKeys(playlistId: Long): Set<String> =
+    dao.getLegacyExcludedTrackKeys(playlistId).toHashSet()
 
   suspend fun markPlaylistScanned(playlistId: Long, timestamp: Long = System.currentTimeMillis()) {
     dao.updatePlaylistLastScannedAt(playlistId, timestamp)
@@ -361,12 +366,15 @@ class PlaylistRepository(private val dao: PlaylistDao) {
     newCandidates: List<ScannedTrackCandidate>,
     missingTrackIds: Set<Long>,
     activeTrackId: Long?,
+    skippedDuplicateKeys: Set<String> = emptySet(),
+    confirmedManualExcludedKeys: Set<String> = emptySet(),
     scannedAt: Long = System.currentTimeMillis(),
   ): DiffRescanApplyReport {
     val playlist = dao.getPlaylist(playlistId)
       ?: return DiffRescanApplyReport(0, 0, emptyList())
     val existing = dao.getTracks(playlistId)
     val excludedKeys = dao.getExcludedTrackKeys(playlistId).toHashSet()
+    val legacyKeys = dao.getLegacyExcludedTrackKeys(playlistId).toHashSet()
 
     val safeMissingIds =
       missingTrackIds
@@ -375,44 +383,49 @@ class PlaylistRepository(private val dao: PlaylistDao) {
     val surviving = existing.filter { it.id !in safeMissingIds }
 
     val existingFileKeys = surviving.mapTo(HashSet()) { buildTrackFileKey(it) }
-    val existingDedupeKeys =
-      surviving.mapTo(HashSet()) { track ->
-        TrackDeduplicator.buildDedupeKey(
-          ScannedTrackCandidate(
-            smbUri = track.smbUri,
-            host = track.host,
-            port = track.port,
-            shareName = track.shareName,
-            relativePath = track.relativePath,
-            fileName = track.fileName,
-            title = track.title,
-            artist = track.artist,
-            album = track.album,
-            hasTagTitle = track.hasTagTitle,
-            hasTagArtist = track.hasTagArtist,
-            durationMs = track.durationMs,
-            fileSizeBytes = track.fileSizeBytes,
-            artworkPath = track.artworkPath,
-            sourceFolderKey = track.sourceFolderKey,
-            lyricsPath = track.lyricsPath,
-            sourceType = track.parsedSourceType,
-            sourceId = track.sourceId,
-            fallbackHost = track.fallbackHost,
-            isSingleFile = track.isSingleFile,
-          )
-        )
-      }
+    val existingDedupeKeys = surviving.mapTo(HashSet()) { TrackDeduplicator.buildDedupeKey(it) }
+    val newlyExcludedDuplicateKeys = skippedDuplicateKeys.toMutableSet()
 
     val filteredNew =
       newCandidates.filter { candidate ->
         val fileKey = buildTrackFileKey(candidate)
         if (fileKey in excludedKeys || fileKey in existingFileKeys) return@filter false
         val dedupeKey = TrackDeduplicator.buildDedupeKey(candidate)
-        if (dedupeKey in existingDedupeKeys) return@filter false
+        if (dedupeKey in existingDedupeKeys) {
+          newlyExcludedDuplicateKeys.add(fileKey)
+          return@filter false
+        }
         existingFileKeys.add(fileKey)
         existingDedupeKeys.add(dedupeKey)
         true
       }
+
+    if (newlyExcludedDuplicateKeys.isNotEmpty()) {
+      val toInsert = newlyExcludedDuplicateKeys.filter { it !in excludedKeys }
+      if (toInsert.isNotEmpty()) {
+        dao.insertExcludedTracks(
+          toInsert.map {
+            ExcludedTrackEntity(
+              playlistId = playlistId,
+              trackKey = it,
+              reason = ExcludedTrackEntity.REASON_DUPLICATE,
+            )
+          }
+        )
+      }
+      val toUpgrade = newlyExcludedDuplicateKeys.filter { it in legacyKeys }
+      for (key in toUpgrade) {
+        dao.updateExcludedTrackReason(playlistId, key, ExcludedTrackEntity.REASON_DUPLICATE)
+      }
+    }
+
+    if (confirmedManualExcludedKeys.isNotEmpty()) {
+      for (key in confirmedManualExcludedKeys) {
+        if (key in legacyKeys && key !in newlyExcludedDuplicateKeys) {
+          dao.updateExcludedTrackReason(playlistId, key, ExcludedTrackEntity.REASON_MANUAL)
+        }
+      }
+    }
 
     val actuallyRemovedIds = existing.filter { it.id in safeMissingIds }.map { it.id }
     if (actuallyRemovedIds.isNotEmpty()) {

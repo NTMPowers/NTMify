@@ -77,6 +77,15 @@ class PlaybackQueueCoordinator(
   private var currentIndex: Int = 0
   private var repeatMode: RepeatModePref = RepeatModePref.ALL
   private var unavailableKeys: Set<String> = emptySet()
+  private var activePlaylistName: String = ""
+
+  fun setPlaylistName(name: String) {
+    synchronized(lock) {
+      activePlaylistName = name.trim()
+    }
+  }
+
+  fun getPlaylistName(): String = synchronized(lock) { activePlaylistName }
 
   fun setUnavailableSourceKeys(keys: Set<String>) {
     synchronized(lock) {
@@ -363,12 +372,31 @@ class PlaybackQueueCoordinator(
  * Also appends `?fallback=<host>` to SMB URIs when a ZeroConfig fallback hostname exists,
  * and allows dynamic USB/local URI re-resolution via [uriResolver].
  */
-fun TrackEntity.toLightweightMediaItem(uriResolver: ((TrackEntity) -> Uri?)? = null): MediaItem {
+fun TrackEntity.toLightweightMediaItem(
+  uriResolver: ((TrackEntity) -> Uri?)? = null,
+  playlistName: String = "",
+): MediaItem {
+  val cleanPlaylist = playlistName.trim()
+  val displayArtist =
+    if (cleanPlaylist.isNotBlank()) {
+      listOfNotNull(artist.takeIf { it.isNotBlank() }, cleanPlaylist).joinToString(" • ")
+    } else {
+      artist
+    }
+  val displayAlbum =
+    if (cleanPlaylist.isNotBlank()) {
+      if (album.isNotBlank()) "$album • $cleanPlaylist" else cleanPlaylist
+    } else {
+      album
+    }
   val metadataBuilder =
     MediaMetadata.Builder()
       .setTitle(title)
-      .setArtist(artist)
-      .setAlbumTitle(album)
+      .setArtist(displayArtist)
+      .setAlbumTitle(displayAlbum)
+      .apply {
+        if (cleanPlaylist.isNotBlank()) setSubtitle(cleanPlaylist)
+      }
 
   if (!artworkPath.isNullOrBlank()) {
     metadataBuilder.setArtworkUri(Uri.fromFile(File(artworkPath)))

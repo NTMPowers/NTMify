@@ -1,7 +1,6 @@
 package com.example.ui
 
 import android.content.Context
-import android.net.ConnectivityManager
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.lifecycle.ViewModel
@@ -323,6 +322,13 @@ class NtmifyViewModel(
       }
     }
 
+    // Keep active playlist name synced to PlaybackQueueCoordinator for Android Auto metadata
+    viewModelScope.launch {
+      activePlaylistFlow.collect { playlist ->
+        queueCoordinator.setPlaylistName(playlist?.name.orEmpty())
+      }
+    }
+
     // Track active playlist sources in monitor & keep coordinator in sync
     viewModelScope.launch {
       activeTracksFlow.collect { tracks ->
@@ -390,6 +396,8 @@ class NtmifyViewModel(
           app?.hasPerformedInitialRandomize = true
           val randomized =
             withContext(Dispatchers.IO) {
+              val name = playlistRepository.getPlaylistOnce(playlistId)?.name.orEmpty()
+              queueCoordinator.setPlaylistName(name)
               playlistRepository.randomizeOnPlaylistStart(playlistId)
             }
           sourceAvailabilityMonitor.registerTracks(randomized)
@@ -560,6 +568,8 @@ class NtmifyViewModel(
       // Randomize the playlist every time playback of the playlist is started
       val tracks =
         withContext(Dispatchers.IO) {
+          val name = playlistRepository.getPlaylistOnce(playlistId)?.name.orEmpty()
+          queueCoordinator.setPlaylistName(name)
           if (autoPlay) playlistRepository.randomizeOnPlaylistStart(playlistId)
           else playlistRepository.getTracksOnce(playlistId)
         }
@@ -742,11 +752,6 @@ class NtmifyViewModel(
 
   // --- Background Diff Rescan, Manual Rescan & Offline Prune ---
 
-  private fun isOnMeteredNetwork(): Boolean {
-    val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-    return runCatching { cm?.isActiveNetworkMetered == true }.getOrDefault(false)
-  }
-
   private fun folderEntityToTarget(entity: PlaylistFolderEntity): FolderScanTarget =
     FolderScanTarget(
       host = entity.host,
@@ -789,10 +794,43 @@ class NtmifyViewModel(
     }
   }
 
-  private suspend fun runDiffRescan(playlistId: Long, isManual: Boolean) {
-    if (isManual) {
-      busyPlaylistActionsFlow.update { it + (playlistId to "Rescanning…") }
+  private fun formatScanProgress(isManual: Boolean, added: Int, missing: Int): String {
+    val verb = if (isManual) "Rescanning" else "Checking playlist"
+    return when {
+      added > 0 && missing > 0 -> "$verb · $added new, $missing removed"
+      added > 0 -> "$verb · $added ${if (added == 1) "new track" else "new tracks"}"
+      missing > 0 -> "$verb · $missing removed"
+      else -> "$verb…"
     }
+  }
+
+  private fun formatPruneProgress(checked: Int, total: Int, offline: Int): String =
+    when {
+      total == 0 -> "Pruning…"
+      offline > 0 -> "Pruning · $checked of $total checked ($offline offline)"
+      else -> "Pruning · $checked of $total checked"
+    }
+
+  private suspend fun runDiffRescan(playlistId: Long, isManual: Boolean) {
+    busyPlaylistActionsFlow.update {
+      it + (playlistId to formatScanProgress(isManual, 0, 0))
+    }
+    var lastProgressUpdateMs = 0L
+    var smbNew = 0
+    var smbMissing = 0
+    var localNew = 0
+    var localMissing = 0
+
+    fun publishScanProgress(force: Boolean = false) {
+      val now = System.currentTimeMillis()
+      if (!force && now - lastProgressUpdateMs < 120L) return
+      lastProgressUpdateMs = now
+      val label = formatScanProgress(isManual, smbNew + localNew, smbMissing + localMissing)
+      busyPlaylistActionsFlow.update { current ->
+        if (current[playlistId] == label) current else current + (playlistId to label)
+      }
+    }
+
     try {
       val folders =
         withContext(Dispatchers.IO) { playlistRepository.getPlaylistFoldersOnce(playlistId) }
@@ -806,6 +844,8 @@ class NtmifyViewModel(
         withContext(Dispatchers.IO) { playlistRepository.getTracksOnce(playlistId) }
       val excludedKeys =
         withContext(Dispatchers.IO) { playlistRepository.getExcludedTrackKeys(playlistId) }
+      val legacyExcludedKeys =
+        withContext(Dispatchers.IO) { playlistRepository.getLegacyExcludedTrackKeys(playlistId) }
 
       val targets = folders.map(::folderEntityToTarget)
       val smbTargets = targets.filter { it.sourceType == SourceType.SMB }
@@ -813,18 +853,31 @@ class NtmifyViewModel(
 
       val newCandidates = mutableListOf<com.example.smb.ScannedTrackCandidate>()
       val missingIds = HashSet<Long>()
+      val skippedDuplicateKeys = HashSet<String>()
+      val confirmedManualExcludedKeys = HashSet<String>()
       var listedAnySource = false
 
-      if (smbTargets.isNotEmpty() && (isManual || !isOnMeteredNetwork())) {
+      if (smbTargets.isNotEmpty()) {
         val smbRes =
           smbRepository.diffScanSmbTargets(
             targets = smbTargets,
             existingTracks = existingTracks,
             excludedFileKeys = excludedKeys,
             maxConcurrency = if (isManual) 2 else 1,
+            legacyExcludedKeysToClassify = legacyExcludedKeys,
+            onProgress = { added, missing ->
+              smbNew = added
+              smbMissing = missing
+              publishScanProgress()
+            },
           )
+        smbNew = smbRes.newCandidates.size
+        smbMissing = smbRes.missingTrackIds.size
+        publishScanProgress(force = true)
         newCandidates.addAll(smbRes.newCandidates)
         missingIds.addAll(smbRes.missingTrackIds)
+        skippedDuplicateKeys.addAll(smbRes.skippedDuplicateKeys)
+        confirmedManualExcludedKeys.addAll(smbRes.confirmedManualExcludedKeys)
         if (smbRes.listedFolderKeys.isNotEmpty()) listedAnySource = true
       }
 
@@ -834,9 +887,20 @@ class NtmifyViewModel(
             targets = localTargets,
             existingTracks = existingTracks,
             excludedFileKeys = excludedKeys,
+            legacyExcludedKeysToClassify = legacyExcludedKeys,
+            onProgress = { added, missing ->
+              localNew = added
+              localMissing = missing
+              publishScanProgress()
+            },
           )
+        localNew = localRes.newCandidates.size
+        localMissing = localRes.missingTrackIds.size
+        publishScanProgress(force = true)
         newCandidates.addAll(localRes.newCandidates)
         missingIds.addAll(localRes.missingTrackIds)
+        skippedDuplicateKeys.addAll(localRes.skippedDuplicateKeys)
+        confirmedManualExcludedKeys.addAll(localRes.confirmedManualExcludedKeys)
         if (localRes.listedFolderKeys.isNotEmpty()) listedAnySource = true
       }
 
@@ -858,6 +922,8 @@ class NtmifyViewModel(
             newCandidates = newCandidates,
             missingTrackIds = missingIds,
             activeTrackId = activeTrackId,
+            skippedDuplicateKeys = skippedDuplicateKeys,
+            confirmedManualExcludedKeys = confirmedManualExcludedKeys,
           )
         }
 
@@ -883,9 +949,7 @@ class NtmifyViewModel(
         }
       }
     } finally {
-      if (isManual) {
-        busyPlaylistActionsFlow.update { it - playlistId }
-      }
+      busyPlaylistActionsFlow.update { it - playlistId }
     }
   }
 
@@ -897,15 +961,62 @@ class NtmifyViewModel(
     backgroundRescanJob?.cancel()
     viewModelScope.launch {
       busyPlaylistActionsFlow.update { it + (playlistId to "Pruning…") }
+      var lastProgressUpdateMs = 0L
       try {
         val tracks = withContext(Dispatchers.IO) { playlistRepository.getTracksOnce(playlistId) }
         if (tracks.isEmpty()) {
           _events.tryEmit(UiEvent.OsdNotice("No tracks to prune"))
           return@launch
         }
+        val totalTracks = tracks.size
+        val smbTrackCount = tracks.count { it.parsedSourceType == SourceType.SMB }
+        var checkedSmb = 0
+        var checkedLocal = 0
+        var offlineSmb = 0
+        var offlineLocal = 0
+
+        fun publishPruneProgress(force: Boolean = false) {
+          val now = System.currentTimeMillis()
+          if (!force && now - lastProgressUpdateMs < 120L) return
+          lastProgressUpdateMs = now
+          val label =
+            formatPruneProgress(
+              checked = (checkedSmb + checkedLocal).coerceAtMost(totalTracks),
+              total = totalTracks,
+              offline = offlineSmb + offlineLocal,
+            )
+          busyPlaylistActionsFlow.update { current ->
+            if (current[playlistId] == label) current else current + (playlistId to label)
+          }
+        }
+
         val offlineIds = HashSet<Long>()
-        offlineIds.addAll(smbRepository.findOfflineOrMissingSmbTrackIds(tracks))
-        offlineIds.addAll(localAndUsbRepository.findOfflineOrMissingLocalTrackIds(tracks))
+        if (smbTrackCount > 0) {
+          offlineIds.addAll(
+            smbRepository.findOfflineOrMissingSmbTrackIds(tracks) { checked, _, offline ->
+              checkedSmb = checked
+              offlineSmb = offline
+              publishPruneProgress()
+            }
+          )
+          checkedSmb = smbTrackCount
+          offlineSmb = offlineIds.size
+          publishPruneProgress(force = true)
+        }
+
+        val localTrackCount = totalTracks - smbTrackCount
+        if (localTrackCount > 0) {
+          val localOffline =
+            localAndUsbRepository.findOfflineOrMissingLocalTrackIds(tracks) { checked, _, offline ->
+              checkedLocal = checked
+              offlineLocal = offline
+              publishPruneProgress()
+            }
+          offlineIds.addAll(localOffline)
+          checkedLocal = localTrackCount
+          offlineLocal = localOffline.size
+          publishPruneProgress(force = true)
+        }
 
         if (offlineIds.isEmpty()) {
           _events.tryEmit(UiEvent.OsdNotice("No offline tracks found"))
@@ -1617,13 +1728,16 @@ class NtmifyViewModel(
     val smbTargets = targets.filter { it.sourceType == SourceType.SMB }
     val localTargets = targets.filter { it.sourceType != SourceType.SMB }
     val combined = mutableListOf<com.example.smb.ScannedTrackCandidate>()
+    val allDropped = mutableListOf<com.example.smb.ScannedTrackCandidate>()
 
     if (smbTargets.isNotEmpty()) {
       val res = smbRepository.scanFoldersRecursively(smbTargets, onProgress)
       if (res.isFailure) {
         if (localTargets.isEmpty()) return res
       } else {
-        combined.addAll(res.getOrThrow().uniqueTracks)
+        val value = res.getOrThrow()
+        combined.addAll(value.uniqueTracks)
+        allDropped.addAll(value.droppedDuplicates)
       }
     }
     if (localTargets.isNotEmpty()) {
@@ -1631,10 +1745,19 @@ class NtmifyViewModel(
       if (res.isFailure) {
         if (combined.isEmpty()) return res
       } else {
-        combined.addAll(res.getOrThrow().uniqueTracks)
+        val value = res.getOrThrow()
+        combined.addAll(value.uniqueTracks)
+        allDropped.addAll(value.droppedDuplicates)
       }
     }
-    return Result.success(com.example.smb.TrackDeduplicator.deduplicate(combined))
+    val finalDedupe = com.example.smb.TrackDeduplicator.deduplicate(combined)
+    allDropped.addAll(finalDedupe.droppedDuplicates)
+    return Result.success(
+      finalDedupe.copy(
+        duplicatesSkipped = allDropped.size,
+        droppedDuplicates = allDropped,
+      )
+    )
   }
 
   fun applySelectedFoldersToNewPlaylist(playlistName: String) {
@@ -1670,6 +1793,10 @@ class NtmifyViewModel(
                 scannedTracks = dedupeResult.uniqueTracks,
                 duplicatesSkipped = dedupeResult.duplicatesSkipped,
                 folders = targets,
+                droppedDuplicateKeys =
+                  dedupeResult.droppedDuplicates.mapTo(HashSet()) {
+                    PlaylistRepository.buildTrackFileKey(it)
+                  },
               )
             _nasState.update {
               it.copy(
@@ -1744,6 +1871,10 @@ class NtmifyViewModel(
                 scannedTracks = dedupeResult.uniqueTracks,
                 scanDuplicatesSkipped = dedupeResult.duplicatesSkipped,
                 addedFolders = addedTargets,
+                droppedDuplicateKeys =
+                  dedupeResult.droppedDuplicates.mapTo(HashSet()) {
+                    PlaylistRepository.buildTrackFileKey(it)
+                  },
               )
             addedCount = report.tracksAdded
             skippedCount = report.duplicatesSkipped
@@ -1797,7 +1928,7 @@ class NtmifyViewModel(
 
   companion object {
     const val BACKGROUND_RESCAN_DELAY_MS: Long = 4_000L
-    const val RESCAN_COOLDOWN_MS: Long = 6L * 60L * 60L * 1000L
+    const val RESCAN_COOLDOWN_MS: Long = 2L * 60L * 60L * 1000L
 
     fun factory(app: NtmifyApplication): ViewModelProvider.Factory =
       object : ViewModelProvider.Factory {

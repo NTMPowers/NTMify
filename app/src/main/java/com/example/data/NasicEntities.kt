@@ -137,7 +137,14 @@ data class ExcludedTrackEntity(
   val playlistId: Long,
   val trackKey: String,
   val excludedAt: Long = System.currentTimeMillis(),
-)
+  val reason: String = REASON_MANUAL,
+) {
+  companion object {
+    const val REASON_MANUAL = "manual"
+    const val REASON_DUPLICATE = "duplicate"
+    const val REASON_LEGACY = "legacy"
+  }
+}
 
 data class PlaylistSummary(
   val id: Long,
@@ -147,4 +154,5 @@ data class PlaylistSummary(
   val createdAt: Long,
   val trackCount: Int,
   val lastScannedAt: Long = 0L,
+  val duplicateCount: Int = 0,
 )

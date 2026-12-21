@@ -596,17 +596,40 @@ class LocalAndUsbRepository(private val context: Context) {
     targets: List<FolderScanTarget>,
     existingTracks: List<TrackEntity>,
     excludedFileKeys: Set<String>,
+    legacyExcludedKeysToClassify: Set<String> = emptySet(),
+    onProgress: (newFound: Int, missingFound: Int) -> Unit = { _, _ -> },
   ): DiffScanResult =
     withContext(Dispatchers.IO) {
       val localTargets = targets.filter { it.sourceType != SourceType.SMB }
       if (localTargets.isEmpty()) return@withContext DiffScanResult()
 
       val existingFileKeys = existingTracks.mapTo(HashSet()) { PlaylistRepository.buildTrackFileKey(it) }
+      val knownDedupeKeys = existingTracks.mapTo(HashSet()) { TrackDeduplicator.buildDedupeKey(it) }
+      val skippedDuplicateKeys = HashSet<String>()
+      val confirmedManualExcludedKeys = HashSet<String>()
       val existingByFolder = existingTracks.groupBy { it.sourceFolderKey }
       val newCandidates = mutableListOf<ScannedTrackCandidate>()
       val missingTrackIds = HashSet<Long>()
       val listedFolderKeys = HashSet<String>()
       val volumes = listStorageVolumes()
+
+      fun acceptCandidate(candidate: ScannedTrackCandidate) {
+        val fileKey = PlaylistRepository.buildTrackFileKey(candidate)
+        val dedupeKey = TrackDeduplicator.buildDedupeKey(candidate)
+        if (fileKey in legacyExcludedKeysToClassify) {
+          if (dedupeKey in knownDedupeKeys) {
+            skippedDuplicateKeys.add(fileKey)
+          } else {
+            confirmedManualExcludedKeys.add(fileKey)
+          }
+        } else if (dedupeKey in knownDedupeKeys) {
+          skippedDuplicateKeys.add(fileKey)
+        } else {
+          knownDedupeKeys.add(dedupeKey)
+          newCandidates.add(candidate)
+          onProgress(newCandidates.size, missingTrackIds.size)
+        }
+      }
 
       for (target in localTargets) {
         currentCoroutineContext().ensureActive()
@@ -618,12 +641,13 @@ class LocalAndUsbRepository(private val context: Context) {
           if (candidate != null) {
             listedFolderKeys.add(folderKey)
             val key = PlaylistRepository.buildTrackFileKey(candidate)
-            if (key !in existingFileKeys && key !in excludedFileKeys) {
-              newCandidates.add(candidate)
+            if (key !in existingFileKeys && (key !in excludedFileKeys || key in legacyExcludedKeysToClassify)) {
+              acceptCandidate(candidate)
             }
           } else if (vol?.isMounted == true || target.relativePath.startsWith("content://")) {
             listedFolderKeys.add(folderKey)
             existingByFolder[folderKey]?.forEach { missingTrackIds.add(it.id) }
+            onProgress(newCandidates.size, missingTrackIds.size)
           }
           continue
         }
@@ -642,8 +666,9 @@ class LocalAndUsbRepository(private val context: Context) {
               startRelativePath = "",
               existingFileKeys = existingFileKeys,
               excludedFileKeys = excludedFileKeys,
+              legacyExcludedKeysToClassify = legacyExcludedKeysToClassify,
               seenFileKeys = seenFileKeys,
-              newCandidates = newCandidates,
+              onCandidate = ::acceptCandidate,
             )
           if (listed) didListCleanly = true
         }
@@ -688,7 +713,10 @@ class LocalAndUsbRepository(private val context: Context) {
                         relativePath = relFromVol,
                       )
                     seenFileKeys.add(fileKey)
-                    if (fileKey !in existingFileKeys && fileKey !in excludedFileKeys) {
+                    if (
+                      fileKey !in existingFileKeys &&
+                        (fileKey !in excludedFileKeys || fileKey in legacyExcludedKeysToClassify)
+                    ) {
                       newAudioFiles.add(entry to relFromVol)
                     }
                   }
@@ -705,7 +733,7 @@ class LocalAndUsbRepository(private val context: Context) {
                   val stem = audio.name.substringBeforeLast('.').lowercase(Locale.ROOT)
                   val sidecarLrc =
                     lrcByStem[stem]?.let { cacheLocalLyrics(target.sourceId, relFromVol, it) }
-                  newCandidates.add(
+                  acceptCandidate(
                     extractFromLocalFile(
                       file = audio,
                       sourceType = target.sourceType,
@@ -741,8 +769,9 @@ class LocalAndUsbRepository(private val context: Context) {
                   startRelativePath = relInTree,
                   existingFileKeys = existingFileKeys,
                   excludedFileKeys = excludedFileKeys,
+                  legacyExcludedKeysToClassify = legacyExcludedKeysToClassify,
                   seenFileKeys = seenFileKeys,
-                  newCandidates = newCandidates,
+                  onCandidate = ::acceptCandidate,
                 )
               if (listed) didListCleanly = true
             }
@@ -766,18 +795,22 @@ class LocalAndUsbRepository(private val context: Context) {
           for (cand in tempCandidates) {
             val key = PlaylistRepository.buildTrackFileKey(cand)
             seenFileKeys.add(key)
-            if (key !in existingFileKeys && key !in excludedFileKeys) {
-              newCandidates.add(cand)
+            if (key !in existingFileKeys && (key !in excludedFileKeys || key in legacyExcludedKeysToClassify)) {
+              acceptCandidate(cand)
             }
           }
         }
 
         if (didListCleanly) {
           listedFolderKeys.add(folderKey)
+          val prevMissing = missingTrackIds.size
           existingByFolder[folderKey]?.forEach { track ->
             if (PlaylistRepository.buildTrackFileKey(track) !in seenFileKeys) {
               missingTrackIds.add(track.id)
             }
+          }
+          if (missingTrackIds.size != prevMissing) {
+            onProgress(newCandidates.size, missingTrackIds.size)
           }
         }
       }
@@ -786,6 +819,8 @@ class LocalAndUsbRepository(private val context: Context) {
         newCandidates = newCandidates,
         missingTrackIds = missingTrackIds,
         listedFolderKeys = listedFolderKeys,
+        skippedDuplicateKeys = skippedDuplicateKeys,
+        confirmedManualExcludedKeys = confirmedManualExcludedKeys,
       )
     }
 
@@ -795,8 +830,9 @@ class LocalAndUsbRepository(private val context: Context) {
     startRelativePath: String,
     existingFileKeys: Set<String>,
     excludedFileKeys: Set<String>,
+    legacyExcludedKeysToClassify: Set<String> = emptySet(),
     seenFileKeys: MutableSet<String>,
-    newCandidates: MutableList<ScannedTrackCandidate>,
+    onCandidate: (ScannedTrackCandidate) -> Unit,
   ): Boolean {
     val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return false
     val startDocId =
@@ -850,7 +886,10 @@ class LocalAndUsbRepository(private val context: Context) {
                       relativePath = childRel,
                     )
                   seenFileKeys.add(fileKey)
-                  if (fileKey !in existingFileKeys && fileKey !in excludedFileKeys) {
+                  if (
+                    fileKey !in existingFileKeys &&
+                      (fileKey !in excludedFileKeys || fileKey in legacyExcludedKeysToClassify)
+                  ) {
                     newAudioEntries.add(Triple(childId, name, size))
                   }
                 }
@@ -882,7 +921,7 @@ class LocalAndUsbRepository(private val context: Context) {
                 DocumentsContract.buildDocumentUriUsingTree(treeUri, lrcDocId),
               )
             }
-          newCandidates.add(
+          onCandidate(
             extractFromContentUri(
               uri = audioUri,
               fileName = name,
@@ -907,12 +946,17 @@ class LocalAndUsbRepository(private val context: Context) {
    * Checks local & USB tracks for explicit pruning: returns IDs of tracks whose volume is
    * unmounted/offline or whose backing file/content URI no longer exists.
    */
-  suspend fun findOfflineOrMissingLocalTrackIds(tracks: List<TrackEntity>): Set<Long> =
+  suspend fun findOfflineOrMissingLocalTrackIds(
+    tracks: List<TrackEntity>,
+    onProgress: (checked: Int, total: Int, offlineFound: Int) -> Unit = { _, _, _ -> },
+  ): Set<Long> =
     withContext(Dispatchers.IO) {
       val localTracks = tracks.filter { it.parsedSourceType != SourceType.SMB }
       if (localTracks.isEmpty()) return@withContext emptySet()
 
       val volumes = listStorageVolumes().associateBy { it.sourceId.lowercase(Locale.ROOT) }
+      val total = localTracks.size
+      var checked = 0
       val offlineIds = HashSet<Long>()
       for (track in localTracks) {
         currentCoroutineContext().ensureActive()
@@ -944,6 +988,10 @@ class LocalAndUsbRepository(private val context: Context) {
           }
         if (!isAccessible) {
           offlineIds.add(track.id)
+        }
+        checked++
+        if (checked == total || checked % 15 == 0) {
+          onProgress(checked, total, offlineIds.size)
         }
       }
       offlineIds

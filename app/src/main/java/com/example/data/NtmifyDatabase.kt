@@ -20,7 +20,8 @@ interface PlaylistDao {
   @Query(
     """
     SELECT p.id, p.name, p.sourceLabel, p.isRandomMode, p.createdAt, p.lastScannedAt,
-           COUNT(t.id) AS trackCount
+           COUNT(t.id) AS trackCount,
+           (SELECT COUNT(*) FROM excluded_tracks e WHERE e.playlistId = p.id AND e.reason = 'duplicate') AS duplicateCount
     FROM playlists p
     LEFT JOIN tracks t ON p.id = t.playlistId
     GROUP BY p.id
@@ -32,7 +33,8 @@ interface PlaylistDao {
   @Query(
     """
     SELECT p.id, p.name, p.sourceLabel, p.isRandomMode, p.createdAt, p.lastScannedAt,
-           COUNT(t.id) AS trackCount
+           COUNT(t.id) AS trackCount,
+           (SELECT COUNT(*) FROM excluded_tracks e WHERE e.playlistId = p.id AND e.reason = 'duplicate') AS duplicateCount
     FROM playlists p
     LEFT JOIN tracks t ON p.id = t.playlistId
     GROUP BY p.id
@@ -149,8 +151,17 @@ interface PlaylistDao {
   @Query("SELECT trackKey FROM excluded_tracks WHERE playlistId = :playlistId")
   suspend fun getExcludedTrackKeys(playlistId: Long): List<String>
 
+  @Query("SELECT trackKey FROM excluded_tracks WHERE playlistId = :playlistId AND reason = 'legacy'")
+  suspend fun getLegacyExcludedTrackKeys(playlistId: Long): List<String>
+
+  @Query("UPDATE excluded_tracks SET reason = :reason WHERE playlistId = :playlistId AND trackKey = :trackKey")
+  suspend fun updateExcludedTrackReason(playlistId: Long, trackKey: String, reason: String)
+
   @Insert(onConflict = OnConflictStrategy.IGNORE)
   suspend fun insertExcludedTrack(excluded: ExcludedTrackEntity)
+
+  @Insert(onConflict = OnConflictStrategy.IGNORE)
+  suspend fun insertExcludedTracks(excluded: List<ExcludedTrackEntity>)
 
   @Query("DELETE FROM excluded_tracks WHERE playlistId = :playlistId AND trackKey = :trackKey")
   suspend fun deleteExcludedTrack(playlistId: Long, trackKey: String)
@@ -173,7 +184,7 @@ interface PlaylistDao {
     ExcludedTrackEntity::class,
     SavedHostEntity::class,
   ],
-  version = 4,
+  version = 5,
   exportSchema = false,
 )
 abstract class NtmifyDatabase : RoomDatabase() {
@@ -273,6 +284,15 @@ abstract class NtmifyDatabase : RoomDatabase() {
         }
       }
 
+    val MIGRATION_4_5 =
+      object : Migration(4, 5) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL(
+            "ALTER TABLE `excluded_tracks` ADD COLUMN `reason` TEXT NOT NULL DEFAULT 'legacy'"
+          )
+        }
+      }
+
     fun getInstance(context: Context): NtmifyDatabase {
       return instance
         ?: synchronized(this) {
@@ -282,7 +302,7 @@ abstract class NtmifyDatabase : RoomDatabase() {
               NtmifyDatabase::class.java,
               "ntmify_music.db",
             )
-              .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+              .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
               .build()
               .also { instance = it }
         }
