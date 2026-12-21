@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import com.example.data.PlaylistRepository
 import com.example.data.SourceType
 import com.example.data.TrackEntity
 import com.example.lyrics.SmbLyricsExtractor
@@ -95,6 +96,12 @@ data class ScanProgress(
   val audioFilesFound: Int = 0,
   val currentFolder: String = "",
   val isFinalizing: Boolean = false,
+)
+
+data class DiffScanResult(
+  val newCandidates: List<ScannedTrackCandidate> = emptyList(),
+  val missingTrackIds: Set<Long> = emptySet(),
+  val listedFolderKeys: Set<String> = emptySet(),
 )
 
 class SmbRepository(private val context: Context) {
@@ -584,6 +591,350 @@ class SmbRepository(private val context: Context) {
         Result.failure(e)
       }
     }
+
+  /**
+   * Fast directory-listing diff scan for SMB targets:
+   * - lists directories only (never re-opens already-indexed audio files)
+   * - extracts metadata only for newly discovered files not in [existingTracks] or [excludedFileKeys]
+   * - marks missing tracks ONLY under folders that were fully listed without network/timeout errors
+   */
+  suspend fun diffScanSmbTargets(
+    targets: List<FolderScanTarget>,
+    existingTracks: List<TrackEntity>,
+    excludedFileKeys: Set<String>,
+    maxConcurrency: Int = 2,
+  ): DiffScanResult =
+    withContext(Dispatchers.IO) {
+      val smbTargets = targets.filter { it.sourceType == SourceType.SMB }
+      if (smbTargets.isEmpty()) return@withContext DiffScanResult()
+
+      val existingFileKeys = existingTracks.mapTo(HashSet()) { PlaylistRepository.buildTrackFileKey(it) }
+      val newCandidates = Collections.synchronizedList(mutableListOf<ScannedTrackCandidate>())
+      val missingTrackIds = HashSet<Long>()
+      val listedFolderKeys = HashSet<String>()
+      val scanSemaphore = Semaphore(permits = maxConcurrency.coerceIn(1, 3))
+
+      val existingByFolder = existingTracks.groupBy { it.sourceFolderKey }
+
+      createClient().use { client ->
+        val byHostPort = smbTargets.groupBy { it.host to it.port }
+        for ((hostPort, hostTargets) in byHostPort) {
+          currentCoroutineContext().ensureActive()
+          val (host, port) = hostPort
+          val fallbackHost =
+            hostTargets.firstNotNullOfOrNull { it.fallbackHost.takeIf { h -> h.isNotBlank() } }.orEmpty()
+          if (fallbackHost.isNotBlank()) registerHostFallback(host, fallbackHost)
+
+          val connPair =
+            try {
+              connectWithFallback(client, host, fallbackHost, port)
+            } catch (ce: CancellationException) {
+              throw ce
+            } catch (_: Throwable) {
+              continue
+            }
+
+          connPair.first.use { connection ->
+            val session =
+              try {
+                authenticate(connection, host.ifBlank { connPair.second })
+              } catch (ce: CancellationException) {
+                throw ce
+              } catch (_: Throwable) {
+                return@use
+              }
+
+            session.use { authedSession ->
+              val byShare = hostTargets.groupBy { it.shareName }
+              for ((shareName, shareTargets) in byShare) {
+                currentCoroutineContext().ensureActive()
+                val diskShare =
+                  try {
+                    authedSession.connectShare(shareName) as? DiskShare
+                  } catch (ce: CancellationException) {
+                    throw ce
+                  } catch (_: Throwable) {
+                    null
+                  } ?: continue
+
+                diskShare.use { share ->
+                  for (target in shareTargets) {
+                    currentCoroutineContext().ensureActive()
+                    val folderKey = target.folderKey
+                    val sourceId = target.sourceId.ifBlank { "$host:$port".lowercase(Locale.ROOT) }
+
+                    if (target.isSingleFile) {
+                      val normFile = normalizeSmbPath(target.relativePath)
+                      val fileKey =
+                        PlaylistRepository.buildFileKey(
+                          sourceType = SourceType.SMB,
+                          sourceId = sourceId,
+                          host = host,
+                          port = port,
+                          shareName = shareName,
+                          relativePath = normFile,
+                        )
+                      try {
+                        val info = share.getFileInformation(normFile).standardInformation
+                        listedFolderKeys.add(folderKey)
+                        if (fileKey !in existingFileKeys && fileKey !in excludedFileKeys) {
+                          val parentDir = normFile.substringBeforeLast('\\', "")
+                          val stem = normFile.substringAfterLast('\\').substringBeforeLast('.')
+                          val sidecarCandidate =
+                            if (parentDir.isEmpty()) "$stem.lrc" else "$parentDir\\$stem.lrc"
+                          val candidate =
+                            extractTrackCandidate(
+                              diskShare = share,
+                              host = host,
+                              port = port,
+                              shareName = shareName,
+                              filePath = normFile,
+                              sizeBytes = info.endOfFile,
+                              folderFallbackArt = null,
+                              sidecarLrcPath = sidecarCandidate,
+                              sourceFolderKey = folderKey,
+                              fallbackHost = target.fallbackHost,
+                              isSingleFile = true,
+                            )
+                          newCandidates.add(candidate)
+                        }
+                      } catch (ce: CancellationException) {
+                        throw ce
+                      } catch (t: Throwable) {
+                        if (isSmbNotFound(t)) {
+                          listedFolderKeys.add(folderKey)
+                          existingByFolder[folderKey]?.forEach { missingTrackIds.add(it.id) }
+                        }
+                      }
+                      continue
+                    }
+
+                    val seenFileKeys = HashSet<String>()
+                    val queue = ArrayDeque<String>()
+                    queue.add(normalizeSmbPath(target.relativePath))
+                    var rootListed = false
+                    var fullyListed = true
+
+                    while (queue.isNotEmpty()) {
+                      currentCoroutineContext().ensureActive()
+                      val currentDir = queue.removeFirst()
+                      val entries =
+                        try {
+                          share.list(currentDir).also {
+                            if (currentDir == normalizeSmbPath(target.relativePath)) {
+                              rootListed = true
+                            }
+                          }
+                        } catch (ce: CancellationException) {
+                          throw ce
+                        } catch (t: Throwable) {
+                          if (!isSmbNotFound(t)) {
+                            fullyListed = false
+                          }
+                          continue
+                        }
+
+                      val subdirs = mutableListOf<String>()
+                      val newAudioEntries = mutableListOf<Pair<String, Long>>()
+                      val lrcByStem = HashMap<String, String>()
+                      var folderCoverPath: String? = null
+
+                      for (entry in entries) {
+                        val name = entry.fileName
+                        if (name == "." || name == "..") continue
+                        val isDir =
+                          (entry.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value) != 0L
+                        val childPath = if (currentDir.isEmpty()) name else "$currentDir\\$name"
+                        if (isDir) {
+                          subdirs.add(childPath)
+                        } else if (isSupportedAudio(name)) {
+                          val fileKey =
+                            PlaylistRepository.buildFileKey(
+                              sourceType = SourceType.SMB,
+                              sourceId = sourceId,
+                              host = host,
+                              port = port,
+                              shareName = shareName,
+                              relativePath = childPath,
+                            )
+                          seenFileKeys.add(fileKey)
+                          if (fileKey !in existingFileKeys && fileKey !in excludedFileKeys) {
+                            newAudioEntries.add(childPath to entry.endOfFile)
+                          }
+                        } else if (name.lowercase(Locale.ROOT).endsWith(".lrc")) {
+                          lrcByStem[name.substringBeforeLast('.').lowercase(Locale.ROOT)] = childPath
+                        } else if (folderCoverPath == null && isCoverImage(name)) {
+                          folderCoverPath = childPath
+                        }
+                      }
+
+                      subdirs.sortBy { it.lowercase(Locale.ROOT) }
+                      queue.addAll(subdirs)
+
+                      if (newAudioEntries.isNotEmpty()) {
+                        val cachedFolderArtPath =
+                          folderCoverPath?.let { cacheFolderCover(share, it) }
+                        val folderCandidates =
+                          coroutineScope {
+                            newAudioEntries
+                              .map { (filePath, sizeBytes) ->
+                                async(Dispatchers.IO) {
+                                  scanSemaphore.withPermit {
+                                    currentCoroutineContext().ensureActive()
+                                    val audioName = filePath.substringAfterLast('\\')
+                                    val stem =
+                                      audioName.substringBeforeLast('.').lowercase(Locale.ROOT)
+                                    extractTrackCandidate(
+                                      diskShare = share,
+                                      host = host,
+                                      port = port,
+                                      shareName = shareName,
+                                      filePath = filePath,
+                                      sizeBytes = sizeBytes,
+                                      folderFallbackArt = cachedFolderArtPath,
+                                      sidecarLrcPath = lrcByStem[stem],
+                                      sourceFolderKey = folderKey,
+                                      fallbackHost = target.fallbackHost,
+                                      isSingleFile = false,
+                                    )
+                                  }
+                                }
+                              }
+                              .awaitAll()
+                          }
+                        newCandidates.addAll(folderCandidates)
+                      }
+                    }
+
+                    if (rootListed && fullyListed) {
+                      listedFolderKeys.add(folderKey)
+                      existingByFolder[folderKey]?.forEach { track ->
+                        if (PlaylistRepository.buildTrackFileKey(track) !in seenFileKeys) {
+                          missingTrackIds.add(track.id)
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      DiffScanResult(
+        newCandidates = newCandidates.toList(),
+        missingTrackIds = missingTrackIds,
+        listedFolderKeys = listedFolderKeys,
+      )
+    }
+
+  /**
+   * Probes all SMB tracks in a playlist for explicit pruning:
+   * - if a host/share is offline, refuses auth, or times out -> ALL tracks on it are marked removable
+   * - if a share responds -> lists each parent folder once and marks missing files or errored folders
+   */
+  suspend fun findOfflineOrMissingSmbTrackIds(tracks: List<TrackEntity>): Set<Long> =
+    withContext(Dispatchers.IO) {
+      val smbTracks = tracks.filter { it.parsedSourceType == SourceType.SMB }
+      if (smbTracks.isEmpty()) return@withContext emptySet()
+
+      val offlineIds = HashSet<Long>()
+      createClient().use { client ->
+        val byHostPort = smbTracks.groupBy { it.host to it.port }
+        for ((hostPort, hostTracks) in byHostPort) {
+          currentCoroutineContext().ensureActive()
+          val (host, port) = hostPort
+          val fallbackHost =
+            hostTracks.firstNotNullOfOrNull { it.fallbackHost.takeIf { h -> h.isNotBlank() } }.orEmpty()
+          if (fallbackHost.isNotBlank()) registerHostFallback(host, fallbackHost)
+
+          val connPair =
+            try {
+              connectWithFallback(client, host, fallbackHost, port)
+            } catch (ce: CancellationException) {
+              throw ce
+            } catch (_: Throwable) {
+              hostTracks.forEach { offlineIds.add(it.id) }
+              continue
+            }
+
+          connPair.first.use { connection ->
+            val session =
+              try {
+                authenticate(connection, host.ifBlank { connPair.second })
+              } catch (ce: CancellationException) {
+                throw ce
+              } catch (_: Throwable) {
+                hostTracks.forEach { offlineIds.add(it.id) }
+                return@use
+              }
+
+            session.use { authedSession ->
+              val byShare = hostTracks.groupBy { it.shareName }
+              for ((shareName, shareTracks) in byShare) {
+                currentCoroutineContext().ensureActive()
+                val diskShare =
+                  try {
+                    authedSession.connectShare(shareName) as? DiskShare
+                  } catch (ce: CancellationException) {
+                    throw ce
+                  } catch (_: Throwable) {
+                    null
+                  }
+                if (diskShare == null) {
+                  shareTracks.forEach { offlineIds.add(it.id) }
+                  continue
+                }
+
+                diskShare.use { share ->
+                  val byParentDir =
+                    shareTracks.groupBy {
+                      normalizeSmbPath(it.relativePath).substringBeforeLast('\\', "")
+                    }
+                  for ((parentDir, dirTracks) in byParentDir) {
+                    currentCoroutineContext().ensureActive()
+                    val namesInDir =
+                      try {
+                        share.list(parentDir)
+                          .asSequence()
+                          .filter { it.fileName != "." && it.fileName != ".." }
+                          .map { it.fileName.lowercase(Locale.ROOT) }
+                          .toHashSet()
+                      } catch (ce: CancellationException) {
+                        throw ce
+                      } catch (_: Throwable) {
+                        null
+                      }
+                    if (namesInDir == null) {
+                      dirTracks.forEach { offlineIds.add(it.id) }
+                    } else {
+                      for (track in dirTracks) {
+                        val fileName =
+                          normalizeSmbPath(track.relativePath).substringAfterLast('\\')
+                            .ifBlank { track.fileName }
+                            .lowercase(Locale.ROOT)
+                        if (fileName !in namesInDir) {
+                          offlineIds.add(track.id)
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      offlineIds
+    }
+
+  private fun isSmbNotFound(t: Throwable): Boolean {
+    val msg = t.message.orEmpty()
+    return msg.contains("STATUS_OBJECT_NAME_NOT_FOUND", ignoreCase = true) ||
+      msg.contains("STATUS_OBJECT_PATH_NOT_FOUND", ignoreCase = true) ||
+      msg.contains("STATUS_NO_SUCH_FILE", ignoreCase = true)
+  }
 
   private fun extractTrackCandidate(
     diskShare: DiskShare,

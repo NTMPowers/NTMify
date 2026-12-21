@@ -21,10 +21,12 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -61,8 +63,11 @@ import kotlinx.coroutines.delay
 fun PlaylistsPane(
   playlists: List<PlaylistSummary>,
   activePlaylistId: Long?,
+  busyPlaylistActions: Map<Long, String> = emptyMap(),
   onSelectPlaylist: (Long) -> Unit,
   onManageFolders: (Long) -> Unit,
+  onRescanPlaylist: (Long) -> Unit = {},
+  onPrunePlaylist: (Long) -> Unit = {},
   onCreatePlaylist: (String) -> Unit,
   onRenamePlaylist: (Long, String) -> Unit,
   onDeletePlaylist: (Long) -> Unit,
@@ -73,6 +78,7 @@ fun PlaylistsPane(
   var showCreateDialog by remember { mutableStateOf(false) }
   var renamingPlaylist by remember { mutableStateOf<PlaylistSummary?>(null) }
   var deletingPlaylist by remember { mutableStateOf<PlaylistSummary?>(null) }
+  var pruningPlaylist by remember { mutableStateOf<PlaylistSummary?>(null) }
   val firstPlaylistFocusRequester = remember { FocusRequester() }
   val newPlaylistFocusRequester = remember { FocusRequester() }
 
@@ -210,8 +216,11 @@ fun PlaylistsPane(
             PlaylistCard(
               playlist = playlist,
               isActive = isActive,
+              busyLabel = busyPlaylistActions[playlist.id],
               onPlay = { onSelectPlaylist(playlist.id) },
               onManageFolders = { onManageFolders(playlist.id) },
+              onRescan = { onRescanPlaylist(playlist.id) },
+              onPrune = { pruningPlaylist = playlist },
               onRename = { renamingPlaylist = playlist },
               onDelete = { deletingPlaylist = playlist },
               modifier = cardModifier,
@@ -276,18 +285,56 @@ fun PlaylistsPane(
       },
     )
   }
+
+  pruningPlaylist?.let { target ->
+    AlertDialog(
+      onDismissRequest = { pruningPlaylist = null },
+      title = { Text("Prune offline tracks?") },
+      text = {
+        Text(
+          "Checks all tracks in \"${target.name}\" and deletes entries that are offline, missing, or time out. Your music files are never deleted."
+        )
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            pruningPlaylist = null
+            onPrunePlaylist(target.id)
+          },
+          modifier =
+            Modifier.heightIn(min = 48.dp)
+              .tvFocusRing(RoundedCornerShape(24.dp))
+              .testTag("confirm_prune_playlist_button"),
+        ) {
+          Text("Prune", color = MaterialTheme.colorScheme.error)
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = { pruningPlaylist = null },
+          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
+        ) {
+          Text("Cancel")
+        }
+      },
+    )
+  }
 }
 
 @Composable
 private fun PlaylistCard(
   playlist: PlaylistSummary,
   isActive: Boolean,
+  busyLabel: String?,
   onPlay: () -> Unit,
   onManageFolders: () -> Unit,
+  onRescan: () -> Unit,
+  onPrune: () -> Unit,
   onRename: () -> Unit,
   onDelete: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val isBusy = busyLabel != null
   Card(
     onClick = onPlay,
     colors =
@@ -304,7 +351,7 @@ private fun PlaylistCard(
   ) {
     Column(
       modifier = Modifier.padding(18.dp),
-      verticalArrangement = Arrangement.spacedBy(12.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
       Row(
         modifier = Modifier.fillMaxWidth(),
@@ -397,6 +444,67 @@ private fun PlaylistCard(
               )
             }
           }
+        }
+      }
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        if (isBusy) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f),
+          ) {
+            CircularProgressIndicator(
+              strokeWidth = 2.dp,
+              modifier = Modifier.size(16.dp),
+            )
+            Text(
+              text = busyLabel.orEmpty(),
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.primary,
+              maxLines = 1,
+            )
+          }
+        } else {
+          Spacer(Modifier.weight(1f))
+        }
+        TextButton(
+          onClick = onRescan,
+          enabled = !isBusy,
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+          modifier =
+            Modifier.heightIn(min = 48.dp)
+              .tvFocusRing(RoundedCornerShape(24.dp))
+              .testTag("rescan_playlist_${playlist.id}"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Refresh,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(Modifier.width(6.dp))
+          Text("Rescan", maxLines = 1)
+        }
+        TextButton(
+          onClick = onPrune,
+          enabled = !isBusy && playlist.trackCount > 0,
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+          modifier =
+            Modifier.heightIn(min = 48.dp)
+              .tvFocusRing(RoundedCornerShape(24.dp))
+              .testTag("prune_playlist_${playlist.id}"),
+        ) {
+          Icon(
+            painter = painterResource(R.drawable.ic_prune),
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(Modifier.width(6.dp))
+          Text("Prune", maxLines = 1)
         }
       }
     }

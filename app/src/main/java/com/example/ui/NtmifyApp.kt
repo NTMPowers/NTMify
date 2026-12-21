@@ -8,6 +8,9 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -114,6 +117,9 @@ fun NtmifyApp(
       ThemeMode.SYSTEM -> isSystemDark
     }
 
+  var osdNoticeText by remember { mutableStateOf<String?>(null) }
+  var osdNoticeSeq by remember { mutableIntStateOf(0) }
+
   LaunchedEffect(events) {
     events.collect { event ->
       when (event) {
@@ -135,7 +141,18 @@ fun NtmifyApp(
             duration = SnackbarDuration.Short,
           )
         }
+        is UiEvent.OsdNotice -> {
+          osdNoticeText = event.text
+          osdNoticeSeq++
+        }
       }
+    }
+  }
+
+  LaunchedEffect(osdNoticeSeq) {
+    if (osdNoticeSeq > 0) {
+      delay(3_200L)
+      osdNoticeText = null
     }
   }
 
@@ -634,25 +651,34 @@ fun NtmifyApp(
         }
         }
         }
-        if (showExitConfirm) {
+        val bottomOsdMessage = if (showExitConfirm) "Press back again to exit" else osdNoticeText
+        AnimatedVisibility(
+          visible = bottomOsdMessage != null,
+          enter = fadeIn(),
+          exit = fadeOut(),
+          modifier =
+            Modifier.align(Alignment.BottomCenter)
+              .then(
+                if (uiState.isFullscreen) Modifier
+                else Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+              )
+              .padding(start = 24.dp, end = 24.dp, bottom = 72.dp),
+        ) {
           Surface(
             shape = RoundedCornerShape(24.dp),
             tonalElevation = 8.dp,
             shadowElevation = 10.dp,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             modifier =
-              Modifier.align(Alignment.BottomCenter)
-                .then(
-                  if (uiState.isFullscreen) Modifier
-                  else Modifier.windowInsetsPadding(WindowInsets.navigationBars)
-                )
-                .padding(start = 24.dp, end = 24.dp, bottom = 72.dp)
-                .testTag("tv_exit_confirm_dialog"),
+              Modifier.testTag(
+                if (showExitConfirm) "tv_exit_confirm_dialog" else "bottom_osd_notice"
+              ),
           ) {
             Text(
-              text = "Press back again to exit",
+              text = bottomOsdMessage.orEmpty(),
               style = MaterialTheme.typography.titleMedium,
               color = MaterialTheme.colorScheme.onSurface,
+              textAlign = TextAlign.Center,
               modifier = Modifier.padding(horizontal = 24.dp, vertical = 14.dp),
             )
           }
@@ -779,8 +805,11 @@ private fun DestinationContent(
       PlaylistsPane(
         playlists = uiState.playlists,
         activePlaylistId = uiState.activePlaylist?.id,
+        busyPlaylistActions = uiState.busyPlaylistActions,
         onSelectPlaylist = { viewModel.selectPlaylist(it, autoPlay = true) },
         onManageFolders = viewModel::openPlaylistFoldersInNas,
+        onRescanPlaylist = viewModel::rescanPlaylist,
+        onPrunePlaylist = viewModel::prunePlaylist,
         onCreatePlaylist = viewModel::createEmptyPlaylist,
         onRenamePlaylist = viewModel::renamePlaylist,
         onDeletePlaylist = viewModel::deletePlaylist,

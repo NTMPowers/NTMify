@@ -1,6 +1,13 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -86,10 +93,13 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import coil.imageLoader
+import coil.request.ImageRequest
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -163,6 +173,31 @@ fun PlayerAndQueuePane(
   }
   BackHandler(enabled = playlistExpanded && !showLyrics) {
     playlistExpanded = false
+  }
+
+  val context = LocalContext.current
+  val currentTrackId = uiState.currentTrack?.id
+  // Preload the next few tracks' artwork into Coil's memory cache so even first-time
+  // playback of a track transitions immediately with no decode delay or flicker.
+  LaunchedEffect(currentTrackId, uiState.filteredQueueTracks) {
+    val queue = uiState.filteredQueueTracks
+    if (queue.isEmpty() || currentTrackId == null) return@LaunchedEffect
+    val idx = queue.indexOfFirst { it.id == currentTrackId }
+    if (idx < 0) return@LaunchedEffect
+    val loader = context.imageLoader
+    for (offset in 1..3) {
+      val nextIdx = (idx + offset) % queue.size
+      val artPath = queue[nextIdx].artworkPath
+      if (!artPath.isNullOrBlank()) {
+        loader.enqueue(
+          ImageRequest.Builder(context)
+            .data(artPath)
+            .size(coil.size.Size.ORIGINAL)
+            .allowHardware(false)
+            .build()
+        )
+      }
+    }
   }
 
   LaunchedEffect(focusPlayPauseTrigger) {
@@ -385,20 +420,29 @@ private fun NowPlayingStage(
       modifier = Modifier.weight(1f).fillMaxWidth(),
       contentAlignment = Alignment.Center,
     ) {
-      if (showLyrics) {
-        SyncedLyricsPanel(
-          lyricsFlow = lyricsFlow,
-          progressFlow = progressFlow,
-          onSeekTo = onSeekTo,
-          modifier = Modifier.fillMaxSize().widthIn(max = 720.dp).then(moveRightHandler),
-        )
-      } else {
-        FittedHeroArtwork(
-          artworkPath = track?.artworkPath,
-          contentDescription = track?.album ?: "Album art",
-          cornerRadius = 16.dp,
-          modifier = Modifier.fillMaxSize(),
-        )
+      Crossfade(
+        targetState = showLyrics,
+        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+        label = "wide_stage_lyrics_crossfade",
+        modifier = Modifier.fillMaxSize(),
+      ) { lyricsVisible ->
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+          if (lyricsVisible) {
+            SyncedLyricsPanel(
+              lyricsFlow = lyricsFlow,
+              progressFlow = progressFlow,
+              onSeekTo = onSeekTo,
+              modifier = Modifier.fillMaxSize().widthIn(max = 720.dp).then(moveRightHandler),
+            )
+          } else {
+            FittedHeroArtwork(
+              artworkPath = track?.artworkPath,
+              contentDescription = track?.album ?: "Album art",
+              cornerRadius = 16.dp,
+              modifier = Modifier.fillMaxSize(),
+            )
+          }
+        }
       }
 
       if (showTrackInfo && track != null) {
@@ -428,25 +472,36 @@ private fun NowPlayingStage(
           .padding(horizontal = 8.dp, vertical = 4.dp)
           .testTag("track_metadata_lyrics_toggle"),
     ) {
-      Text(
-        text = track?.title ?: "Select a track",
-        style = MaterialTheme.typography.headlineMedium,
-        color = MaterialTheme.colorScheme.onSurface,
-        textAlign = TextAlign.Center,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
-      Spacer(Modifier.height(2.dp))
-      Text(
-        text =
-          if (track != null) "${track.artist} • ${track.album}"
-          else "Choose a song from the queue",
-        style = MaterialTheme.typography.bodyLarge,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        textAlign = TextAlign.Center,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
+      AnimatedContent(
+        targetState = track,
+        transitionSpec = {
+          fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing)) togetherWith
+            fadeOut(animationSpec = tween(160, easing = FastOutSlowInEasing))
+        },
+        label = "wide_track_metadata_fade",
+      ) { displayedTrack ->
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+          Text(
+            text = displayedTrack?.title ?: "Select a track",
+            style = MaterialTheme.typography.headlineMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Spacer(Modifier.height(2.dp))
+          Text(
+            text =
+              if (displayedTrack != null) "${displayedTrack.artist} • ${displayedTrack.album}"
+              else "Choose a song from the queue",
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
       if (!showLyrics) {
         LiveLyricCaption(
           lyricsFlow = lyricsFlow,
@@ -901,20 +956,29 @@ private fun CompactNowPlayingStage(
           modifier = Modifier.weight(1f).fillMaxWidth(),
           contentAlignment = Alignment.Center,
         ) {
-          if (showLyrics) {
-            SyncedLyricsPanel(
-              lyricsFlow = lyricsFlow,
-              progressFlow = progressFlow,
-              onSeekTo = onSeekTo,
-              modifier = Modifier.fillMaxSize(),
-            )
-          } else {
-            FittedHeroArtwork(
-              artworkPath = track?.artworkPath,
-              contentDescription = track?.album ?: "Album art",
-              cornerRadius = 20.dp,
-              modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp),
-            )
+          Crossfade(
+            targetState = showLyrics,
+            animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+            label = "compact_stage_lyrics_crossfade",
+            modifier = Modifier.fillMaxSize(),
+          ) { lyricsVisible ->
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+              if (lyricsVisible) {
+                SyncedLyricsPanel(
+                  lyricsFlow = lyricsFlow,
+                  progressFlow = progressFlow,
+                  onSeekTo = onSeekTo,
+                  modifier = Modifier.fillMaxSize(),
+                )
+              } else {
+                FittedHeroArtwork(
+                  artworkPath = track?.artworkPath,
+                  contentDescription = track?.album ?: "Album art",
+                  cornerRadius = 20.dp,
+                  modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp),
+                )
+              }
+            }
           }
         }
 
@@ -929,25 +993,36 @@ private fun CompactNowPlayingStage(
               .padding(horizontal = 8.dp, vertical = 4.dp)
               .testTag("compact_metadata_lyrics_toggle"),
         ) {
-          Text(
-            text = track?.title ?: "Select a track",
-            style = MaterialTheme.typography.headlineSmall,
-            color = MaterialTheme.colorScheme.onSurface,
-            textAlign = TextAlign.Center,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
-          Spacer(Modifier.height(2.dp))
-          Text(
-            text =
-              if (track != null) "${track.artist} • ${track.album}"
-              else "Expand playlist below to choose a song",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
+          AnimatedContent(
+            targetState = track,
+            transitionSpec = {
+              fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing)) togetherWith
+                fadeOut(animationSpec = tween(160, easing = FastOutSlowInEasing))
+            },
+            label = "compact_track_metadata_fade",
+          ) { displayedTrack ->
+            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+              Text(
+                text = displayedTrack?.title ?: "Select a track",
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              Spacer(Modifier.height(2.dp))
+              Text(
+                text =
+                  if (displayedTrack != null) "${displayedTrack.artist} • ${displayedTrack.album}"
+                  else "Expand playlist below to choose a song",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
           if (!showLyrics) {
             LiveLyricCaption(
               lyricsFlow = lyricsFlow,

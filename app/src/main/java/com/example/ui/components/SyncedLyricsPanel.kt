@@ -1,5 +1,14 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -157,45 +166,68 @@ fun LiveLyricCaption(
   modifier: Modifier = Modifier,
 ) {
   val lyrics by lyricsFlow.collectAsStateWithLifecycle()
-  if (lyrics.lines.isEmpty()) return
-
   val progress by progressFlow.collectAsStateWithLifecycle()
   val idx = if (lyrics.isSynced) lyrics.activeLineIndexAt(progress.positionMs) else 0
   val lineText =
-    if (idx >= 0 && idx < lyrics.lines.size) lyrics.lines[idx].text
-    else lyrics.lines.firstOrNull()?.text ?: ""
+    when {
+      lyrics.lines.isEmpty() -> ""
+      idx >= 0 && idx < lyrics.lines.size -> lyrics.lines[idx].text
+      else -> lyrics.lines.firstOrNull()?.text.orEmpty()
+    }
 
-  if (lineText.isBlank()) return
-
-  Surface(
-    onClick = onClick,
-    shape = RoundedCornerShape(10.dp),
-    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
-    modifier =
-      modifier
-        .heightIn(min = 48.dp)
-        .tvFocusRing(RoundedCornerShape(10.dp))
-        .testTag("live_lyric_caption"),
+  AnimatedVisibility(
+    visible = lineText.isNotBlank(),
+    enter =
+      fadeIn(animationSpec = tween(240, easing = FastOutSlowInEasing)) +
+        expandVertically(
+          expandFrom = Alignment.Top,
+          animationSpec = tween(260, easing = FastOutSlowInEasing),
+        ),
+    exit =
+      fadeOut(animationSpec = tween(180, easing = FastOutSlowInEasing)) +
+        shrinkVertically(
+          shrinkTowards = Alignment.Top,
+          animationSpec = tween(240, easing = FastOutSlowInEasing),
+        ),
+    modifier = modifier,
   ) {
-    Row(
-      modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    Surface(
+      onClick = onClick,
+      shape = RoundedCornerShape(10.dp),
+      color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+      modifier =
+        Modifier.heightIn(min = 48.dp)
+          .tvFocusRing(RoundedCornerShape(10.dp))
+          .testTag("live_lyric_caption"),
     ) {
-      Icon(
-        painter = painterResource(R.drawable.ic_lyrics),
-        contentDescription = null,
-        tint = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.size(16.dp),
-      )
-      Text(
-        text = lineText,
-        style = MaterialTheme.typography.bodyMedium,
-        fontWeight = FontWeight.Medium,
-        color = MaterialTheme.colorScheme.primary,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
+      Row(
+        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Icon(
+          painter = painterResource(R.drawable.ic_lyrics),
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.size(16.dp),
+        )
+        AnimatedContent(
+          targetState = lineText,
+          transitionSpec = {
+            fadeIn(animationSpec = tween(180)) togetherWith fadeOut(animationSpec = tween(140))
+          },
+          label = "live_lyric_line_fade",
+        ) { text ->
+          Text(
+            text = text,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.primary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
     }
   }
 }

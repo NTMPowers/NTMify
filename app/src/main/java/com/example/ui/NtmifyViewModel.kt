@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.lifecycle.ViewModel
@@ -112,17 +113,21 @@ data class NtmifyUiState(
   val isReady: Boolean = false,
   val unavailableTrackIds: Set<Long> = emptySet(),
   val allSourcesUnavailable: Boolean = false,
+  val busyPlaylistActions: Map<Long, String> = emptyMap(),
 ) {
   val hasUnappliedFilter: Boolean
     get() = queueSearchQuery.trim() != appliedPlaybackFilter
 
   val shouldKeepScreenOn: Boolean
-    get() = preferences.keepScreenOnWhilePlaying && (playback.isPlaying || playback.showPauseControl)
+    get() =
+      preferences.keepScreenOnWhilePlaying &&
+        (playback.isPlaying || playback.showPauseControl || playback.playWhenReady || playback.isBuffering)
 }
 
 sealed interface UiEvent {
   data class TrackRemoved(val track: TrackEntity) : UiEvent
   data class Message(val text: String) : UiEvent
+  data class OsdNotice(val text: String) : UiEvent
 }
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
@@ -158,11 +163,13 @@ class NtmifyViewModel(
   private var discoveryJob: Job? = null
   private var discoveryTimeoutJob: Job? = null
   private var scanJob: Job? = null
+  private var backgroundRescanJob: Job? = null
   private var lyricsJob: Job? = null
   private var lastUndoTrack: TrackEntity? = null
   private var hasInitializedQueue = false
   private var hasNotifiedAllUnavailable = false
   private val lyricsCheckedTrackIds = HashSet<Long>()
+  private val busyPlaylistActionsFlow = MutableStateFlow<Map<Long, String>>(emptyMap())
 
   private val activePlaylistIdFlow =
     combine(playlistRepository.playlists, preferencesRepository.preferences) { lists, prefs ->
@@ -228,6 +235,7 @@ class NtmifyViewModel(
     val scrollTrigger: Int,
     val isFullscreen: Boolean,
     val unavailableKeys: Set<String>,
+    val busyPlaylistActions: Map<Long, String>,
   )
 
   private val auxTupleFlow =
@@ -236,8 +244,9 @@ class NtmifyViewModel(
       scrollTriggerFlow,
       fullscreenFlow,
       sourceAvailabilityMonitor.unavailableKeys,
-    ) { prefs, scrollTrigger, isFullscreen, unavailableKeys ->
-      AuxUiTuple(prefs, scrollTrigger, isFullscreen, unavailableKeys)
+      busyPlaylistActionsFlow,
+    ) { prefs, scrollTrigger, isFullscreen, unavailableKeys, busyActions ->
+      AuxUiTuple(prefs, scrollTrigger, isFullscreen, unavailableKeys, busyActions)
     }
 
   val uiState: StateFlow<NtmifyUiState> =
@@ -282,6 +291,7 @@ class NtmifyViewModel(
         isReady = true,
         unavailableTrackIds = unavailableIds,
         allSourcesUnavailable = allUnavailable,
+        busyPlaylistActions = aux.busyPlaylistActions,
       )
     }
       .flowOn(Dispatchers.Default)
@@ -388,6 +398,7 @@ class NtmifyViewModel(
             playbackController.loadQueue(randomized, startIndex = 0, playWhenReady = true)
           }
           scrollTriggerFlow.update { it + 1 }
+          scheduleBackgroundRescan(playlistId)
         }
       }
     }
@@ -558,6 +569,9 @@ class NtmifyViewModel(
       playbackController.loadQueue(tracks, startIndex = 0, playWhenReady = autoPlay)
       scrollTriggerFlow.update { it + 1 }
       destinationFlow.value = AppDestination.PLAYER
+      if (autoPlay) {
+        scheduleBackgroundRescan(playlistId)
+      }
     }
   }
 
@@ -718,9 +732,208 @@ class NtmifyViewModel(
         setNasTargetPlaylist(null)
       }
       if (wasActive) {
+        backgroundRescanJob?.cancel()
         hasNotifiedAllUnavailable = false
         playbackController.loadQueue(emptyList(), playWhenReady = false)
         preferencesRepository.setActivePlaylistId(null)
+      }
+    }
+  }
+
+  // --- Background Diff Rescan, Manual Rescan & Offline Prune ---
+
+  private fun isOnMeteredNetwork(): Boolean {
+    val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    return runCatching { cm?.isActiveNetworkMetered == true }.getOrDefault(false)
+  }
+
+  private fun folderEntityToTarget(entity: PlaylistFolderEntity): FolderScanTarget =
+    FolderScanTarget(
+      host = entity.host,
+      displayName = entity.displayName,
+      port = entity.port,
+      shareName = entity.shareName,
+      relativePath = entity.relativePath,
+      label = entity.label,
+      sourceType = SourceType.fromString(entity.sourceType),
+      sourceId = entity.sourceId,
+      fallbackHost = entity.fallbackHost,
+      isSingleFile = entity.isSingleFile,
+    )
+
+  /**
+   * Starts a low-priority directory-listing diff scan a few seconds after playlist playback begins
+   * so initial startup and buffering are never delayed. Skips if scanned within the cooldown window.
+   */
+  private fun scheduleBackgroundRescan(playlistId: Long) {
+    backgroundRescanJob?.cancel()
+    backgroundRescanJob =
+      viewModelScope.launch {
+        delay(BACKGROUND_RESCAN_DELAY_MS)
+        val playlist =
+          withContext(Dispatchers.IO) { playlistRepository.getPlaylistOnce(playlistId) }
+            ?: return@launch
+        val ageMs = System.currentTimeMillis() - playlist.lastScannedAt
+        if (playlist.lastScannedAt > 0L && ageMs < RESCAN_COOLDOWN_MS) {
+          return@launch
+        }
+        runDiffRescan(playlistId = playlistId, isManual = false)
+      }
+  }
+
+  fun rescanPlaylist(playlistId: Long) {
+    if (playlistId in busyPlaylistActionsFlow.value) return
+    backgroundRescanJob?.cancel()
+    viewModelScope.launch {
+      runDiffRescan(playlistId = playlistId, isManual = true)
+    }
+  }
+
+  private suspend fun runDiffRescan(playlistId: Long, isManual: Boolean) {
+    if (isManual) {
+      busyPlaylistActionsFlow.update { it + (playlistId to "Rescanning…") }
+    }
+    try {
+      val folders =
+        withContext(Dispatchers.IO) { playlistRepository.getPlaylistFoldersOnce(playlistId) }
+      if (folders.isEmpty()) {
+        if (isManual) {
+          _events.tryEmit(UiEvent.OsdNotice("No folders to rescan"))
+        }
+        return
+      }
+      val existingTracks =
+        withContext(Dispatchers.IO) { playlistRepository.getTracksOnce(playlistId) }
+      val excludedKeys =
+        withContext(Dispatchers.IO) { playlistRepository.getExcludedTrackKeys(playlistId) }
+
+      val targets = folders.map(::folderEntityToTarget)
+      val smbTargets = targets.filter { it.sourceType == SourceType.SMB }
+      val localTargets = targets.filter { it.sourceType != SourceType.SMB }
+
+      val newCandidates = mutableListOf<com.example.smb.ScannedTrackCandidate>()
+      val missingIds = HashSet<Long>()
+      var listedAnySource = false
+
+      if (smbTargets.isNotEmpty() && (isManual || !isOnMeteredNetwork())) {
+        val smbRes =
+          smbRepository.diffScanSmbTargets(
+            targets = smbTargets,
+            existingTracks = existingTracks,
+            excludedFileKeys = excludedKeys,
+            maxConcurrency = if (isManual) 2 else 1,
+          )
+        newCandidates.addAll(smbRes.newCandidates)
+        missingIds.addAll(smbRes.missingTrackIds)
+        if (smbRes.listedFolderKeys.isNotEmpty()) listedAnySource = true
+      }
+
+      if (localTargets.isNotEmpty()) {
+        val localRes =
+          localAndUsbRepository.diffScanLocalTargets(
+            targets = localTargets,
+            existingTracks = existingTracks,
+            excludedFileKeys = excludedKeys,
+          )
+        newCandidates.addAll(localRes.newCandidates)
+        missingIds.addAll(localRes.missingTrackIds)
+        if (localRes.listedFolderKeys.isNotEmpty()) listedAnySource = true
+      }
+
+      if (!listedAnySource) {
+        if (isManual) {
+          _events.tryEmit(UiEvent.OsdNotice("Sources are offline"))
+        }
+        return
+      }
+
+      val isActivePlaylist = uiState.value.activePlaylist?.id == playlistId
+      val activeTrackId =
+        if (isActivePlaylist) playbackController.state.value.currentTrackId else null
+
+      val report =
+        withContext(Dispatchers.IO) {
+          playlistRepository.applyDiffRescan(
+            playlistId = playlistId,
+            newCandidates = newCandidates,
+            missingTrackIds = missingIds,
+            activeTrackId = activeTrackId,
+          )
+        }
+
+      if ((report.tracksAdded > 0 || report.tracksRemoved > 0) && isActivePlaylist) {
+        val activeFilter = appliedFilterFlow.value
+        val activeQueue = filterTracks(report.updatedQueue, activeFilter)
+        val anchor = activeTrackId?.takeIf { id -> activeQueue.any { it.id == id } }
+        sourceAvailabilityMonitor.registerTracks(report.updatedQueue)
+        playbackController.syncReorderedQueue(activeQueue, anchorTrackId = anchor)
+      }
+
+      if (report.tracksAdded > 0) {
+        val noun = if (report.tracksAdded == 1) "track" else "tracks"
+        val extra =
+          if (report.tracksRemoved > 0) ", removed ${report.tracksRemoved}" else ""
+        _events.tryEmit(UiEvent.OsdNotice("Added ${report.tracksAdded} new $noun$extra"))
+      } else if (isManual) {
+        if (report.tracksRemoved > 0) {
+          val noun = if (report.tracksRemoved == 1) "track" else "tracks"
+          _events.tryEmit(UiEvent.OsdNotice("Removed ${report.tracksRemoved} missing $noun"))
+        } else {
+          _events.tryEmit(UiEvent.OsdNotice("Playlist is up to date"))
+        }
+      }
+    } finally {
+      if (isManual) {
+        busyPlaylistActionsFlow.update { it - playlistId }
+      }
+    }
+  }
+
+  /**
+   * Actively probes every track's source and deletes tracks that are offline, missing, or time out.
+   */
+  fun prunePlaylist(playlistId: Long) {
+    if (playlistId in busyPlaylistActionsFlow.value) return
+    backgroundRescanJob?.cancel()
+    viewModelScope.launch {
+      busyPlaylistActionsFlow.update { it + (playlistId to "Pruning…") }
+      try {
+        val tracks = withContext(Dispatchers.IO) { playlistRepository.getTracksOnce(playlistId) }
+        if (tracks.isEmpty()) {
+          _events.tryEmit(UiEvent.OsdNotice("No tracks to prune"))
+          return@launch
+        }
+        val offlineIds = HashSet<Long>()
+        offlineIds.addAll(smbRepository.findOfflineOrMissingSmbTrackIds(tracks))
+        offlineIds.addAll(localAndUsbRepository.findOfflineOrMissingLocalTrackIds(tracks))
+
+        if (offlineIds.isEmpty()) {
+          _events.tryEmit(UiEvent.OsdNotice("No offline tracks found"))
+          return@launch
+        }
+
+        val report =
+          withContext(Dispatchers.IO) {
+            playlistRepository.pruneTracks(playlistId, offlineIds)
+          }
+
+        if (uiState.value.activePlaylist?.id == playlistId) {
+          val activeFilter = appliedFilterFlow.value
+          val activeQueue = filterTracks(report.updatedQueue, activeFilter)
+          val curId = playbackController.state.value.currentTrackId
+          val anchor = curId?.takeIf { id -> activeQueue.any { it.id == id } }
+          sourceAvailabilityMonitor.registerTracks(report.updatedQueue)
+          if (activeQueue.isEmpty()) {
+            playbackController.loadQueue(emptyList(), playWhenReady = false)
+          } else {
+            playbackController.syncReorderedQueue(activeQueue, anchorTrackId = anchor)
+          }
+        }
+
+        val noun = if (report.tracksRemoved == 1) "track" else "tracks"
+        _events.tryEmit(UiEvent.OsdNotice("Pruned ${report.tracksRemoved} offline $noun"))
+      } finally {
+        busyPlaylistActionsFlow.update { it - playlistId }
       }
     }
   }
@@ -1577,11 +1790,15 @@ class NtmifyViewModel(
   override fun onCleared() {
     stopZeroConfigDiscovery()
     scanJob?.cancel()
+    backgroundRescanJob?.cancel()
     lyricsJob?.cancel()
     super.onCleared()
   }
 
   companion object {
+    const val BACKGROUND_RESCAN_DELAY_MS: Long = 4_000L
+    const val RESCAN_COOLDOWN_MS: Long = 6L * 60L * 60L * 1000L
+
     fun factory(app: NtmifyApplication): ViewModelProvider.Factory =
       object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")

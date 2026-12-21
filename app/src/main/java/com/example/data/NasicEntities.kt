@@ -23,6 +23,7 @@ data class PlaylistEntity(
   val sourceLabel: String,
   val isRandomMode: Boolean = true,
   val createdAt: Long = System.currentTimeMillis(),
+  val lastScannedAt: Long = 0L,
 )
 
 @Entity(
@@ -116,6 +117,28 @@ data class SavedHostEntity(
   val fallbackHost: String = "",
 )
 
+@Entity(
+  tableName = "excluded_tracks",
+  foreignKeys = [
+    ForeignKey(
+      entity = PlaylistEntity::class,
+      parentColumns = ["id"],
+      childColumns = ["playlistId"],
+      onDelete = ForeignKey.CASCADE,
+    )
+  ],
+  indices = [
+    Index(value = ["playlistId"]),
+    Index(value = ["playlistId", "trackKey"], unique = true),
+  ],
+)
+data class ExcludedTrackEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+  val playlistId: Long,
+  val trackKey: String,
+  val excludedAt: Long = System.currentTimeMillis(),
+)
+
 data class PlaylistSummary(
   val id: Long,
   val name: String,
@@ -123,4 +146,5 @@ data class PlaylistSummary(
   val isRandomMode: Boolean,
   val createdAt: Long,
   val trackCount: Int,
+  val lastScannedAt: Long = 0L,
 )

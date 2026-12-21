@@ -16,9 +16,11 @@ import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
+import com.example.data.PlaylistRepository
 import com.example.data.SourceType
 import com.example.data.TrackEntity
 import com.example.smb.DeduplicationResult
+import com.example.smb.DiffScanResult
 import com.example.smb.FolderScanTarget
 import com.example.smb.ScanProgress
 import com.example.smb.ScannedTrackCandidate
@@ -584,6 +586,367 @@ class LocalAndUsbRepository(private val context: Context) {
       } catch (e: Exception) {
         Result.failure(e)
       }
+    }
+
+  /**
+   * Fast diff scan for local & USB targets: only extracts tags/art for newly discovered files
+   * and marks tracks missing only when their source folder actually listed cleanly.
+   */
+  suspend fun diffScanLocalTargets(
+    targets: List<FolderScanTarget>,
+    existingTracks: List<TrackEntity>,
+    excludedFileKeys: Set<String>,
+  ): DiffScanResult =
+    withContext(Dispatchers.IO) {
+      val localTargets = targets.filter { it.sourceType != SourceType.SMB }
+      if (localTargets.isEmpty()) return@withContext DiffScanResult()
+
+      val existingFileKeys = existingTracks.mapTo(HashSet()) { PlaylistRepository.buildTrackFileKey(it) }
+      val existingByFolder = existingTracks.groupBy { it.sourceFolderKey }
+      val newCandidates = mutableListOf<ScannedTrackCandidate>()
+      val missingTrackIds = HashSet<Long>()
+      val listedFolderKeys = HashSet<String>()
+      val volumes = listStorageVolumes()
+
+      for (target in localTargets) {
+        currentCoroutineContext().ensureActive()
+        val vol = volumes.firstOrNull { it.sourceId.equals(target.sourceId, ignoreCase = true) }
+        val folderKey = target.folderKey
+
+        if (target.isSingleFile) {
+          val candidate = scanSingleFileTarget(target, vol)
+          if (candidate != null) {
+            listedFolderKeys.add(folderKey)
+            val key = PlaylistRepository.buildTrackFileKey(candidate)
+            if (key !in existingFileKeys && key !in excludedFileKeys) {
+              newCandidates.add(candidate)
+            }
+          } else if (vol?.isMounted == true || target.relativePath.startsWith("content://")) {
+            listedFolderKeys.add(folderKey)
+            existingByFolder[folderKey]?.forEach { missingTrackIds.add(it.id) }
+          }
+          continue
+        }
+
+        val cleanRel = target.relativePath.replace('\\', '/').trim('/')
+        val explicitTreeUri = target.shareName.takeIf { it.startsWith("content://") }
+        val seenFileKeys = HashSet<String>()
+        var didListCleanly = false
+
+        // 1. Explicit SAF tree URI
+        if (!explicitTreeUri.isNullOrBlank()) {
+          val listed =
+            diffScanSafTree(
+              treeUri = Uri.parse(explicitTreeUri),
+              target = target,
+              startRelativePath = "",
+              existingFileKeys = existingFileKeys,
+              excludedFileKeys = excludedFileKeys,
+              seenFileKeys = seenFileKeys,
+              newCandidates = newCandidates,
+            )
+          if (listed) didListCleanly = true
+        }
+
+        // 2. Direct filesystem traversal
+        if (!didListCleanly) {
+          val mountPath = vol?.mountPath
+          val rootFile =
+            if (!mountPath.isNullOrBlank()) {
+              if (cleanRel.isEmpty()) File(mountPath) else File(mountPath, cleanRel)
+            } else null
+
+          if (rootFile != null && rootFile.exists() && rootFile.canRead()) {
+            val queue = ArrayDeque<File>()
+            queue.add(rootFile)
+            var rootListed = false
+            while (queue.isNotEmpty()) {
+              currentCoroutineContext().ensureActive()
+              val dir = queue.removeFirst()
+              val entries = dir.listFiles() ?: continue
+              if (dir == rootFile) rootListed = true
+              val lrcByStem = HashMap<String, File>()
+              var coverFile: File? = null
+              val newAudioFiles = mutableListOf<Pair<File, String>>()
+              val subdirs = mutableListOf<File>()
+              for (entry in entries) {
+                val name = entry.name
+                if (name.startsWith(".")) continue
+                when {
+                  entry.isDirectory -> subdirs.add(entry)
+                  SmbRepository.isSupportedAudio(name) -> {
+                    val relFromVol =
+                      if (mountPath != null) entry.absolutePath.removePrefix(mountPath).trimStart('/')
+                      else entry.absolutePath
+                    val fileKey =
+                      PlaylistRepository.buildFileKey(
+                        sourceType = target.sourceType,
+                        sourceId = target.sourceId,
+                        host = target.sourceId,
+                        port = 0,
+                        shareName = target.displayName,
+                        relativePath = relFromVol,
+                      )
+                    seenFileKeys.add(fileKey)
+                    if (fileKey !in existingFileKeys && fileKey !in excludedFileKeys) {
+                      newAudioFiles.add(entry to relFromVol)
+                    }
+                  }
+                  name.lowercase(Locale.ROOT).endsWith(".lrc") ->
+                    lrcByStem[name.substringBeforeLast('.').lowercase(Locale.ROOT)] = entry
+                  coverFile == null && SmbRepository.isCoverImage(name) -> coverFile = entry
+                }
+              }
+              subdirs.sortBy { it.name.lowercase(Locale.ROOT) }
+              queue.addAll(subdirs)
+              if (newAudioFiles.isNotEmpty()) {
+                val folderArt = coverFile?.let { cacheLocalCover(it) }
+                for ((audio, relFromVol) in newAudioFiles) {
+                  val stem = audio.name.substringBeforeLast('.').lowercase(Locale.ROOT)
+                  val sidecarLrc =
+                    lrcByStem[stem]?.let { cacheLocalLyrics(target.sourceId, relFromVol, it) }
+                  newCandidates.add(
+                    extractFromLocalFile(
+                      file = audio,
+                      sourceType = target.sourceType,
+                      sourceId = target.sourceId,
+                      shareName = target.displayName,
+                      relativePath = relFromVol,
+                      sourceFolderKey = folderKey,
+                      folderFallbackArt = folderArt,
+                      sidecarLyricsPath = sidecarLrc,
+                      isSingleFile = false,
+                    )
+                  )
+                }
+              }
+            }
+            if (rootListed) didListCleanly = true
+          }
+        }
+
+        // 3. Persisted volume SAF tree URI fallback
+        if (!didListCleanly) {
+          val volTreeUriStr = vol?.persistedTreeUri
+          if (!volTreeUriStr.isNullOrBlank() && volTreeUriStr != explicitTreeUri) {
+            val treeUri = Uri.parse(volTreeUriStr)
+            val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+            val relInTree =
+              if (rootDocId != null) relativePathInsideTreeDocId(rootDocId, cleanRel) else cleanRel
+            if (relInTree != null) {
+              val listed =
+                diffScanSafTree(
+                  treeUri = treeUri,
+                  target = target,
+                  startRelativePath = relInTree,
+                  existingFileKeys = existingFileKeys,
+                  excludedFileKeys = excludedFileKeys,
+                  seenFileKeys = seenFileKeys,
+                  newCandidates = newCandidates,
+                )
+              if (listed) didListCleanly = true
+            }
+          }
+        }
+
+        // 4. MediaStore fallback for internal storage
+        if (!didListCleanly && target.sourceType == SourceType.LOCAL && hasAudioReadPermission()) {
+          val tempCandidates = mutableListOf<ScannedTrackCandidate>()
+          runCatching {
+            scanMediaStoreRecursively(
+              target = target,
+              relativePath = cleanRel,
+              candidates = tempCandidates,
+              foldersVisitedStart = 0,
+              completedTracks = AtomicInteger(0),
+              onProgress = {},
+            )
+            didListCleanly = true
+          }
+          for (cand in tempCandidates) {
+            val key = PlaylistRepository.buildTrackFileKey(cand)
+            seenFileKeys.add(key)
+            if (key !in existingFileKeys && key !in excludedFileKeys) {
+              newCandidates.add(cand)
+            }
+          }
+        }
+
+        if (didListCleanly) {
+          listedFolderKeys.add(folderKey)
+          existingByFolder[folderKey]?.forEach { track ->
+            if (PlaylistRepository.buildTrackFileKey(track) !in seenFileKeys) {
+              missingTrackIds.add(track.id)
+            }
+          }
+        }
+      }
+
+      DiffScanResult(
+        newCandidates = newCandidates,
+        missingTrackIds = missingTrackIds,
+        listedFolderKeys = listedFolderKeys,
+      )
+    }
+
+  private suspend fun diffScanSafTree(
+    treeUri: Uri,
+    target: FolderScanTarget,
+    startRelativePath: String,
+    existingFileKeys: Set<String>,
+    excludedFileKeys: Set<String>,
+    seenFileKeys: MutableSet<String>,
+    newCandidates: MutableList<ScannedTrackCandidate>,
+  ): Boolean {
+    val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return false
+    val startDocId =
+      if (startRelativePath.isBlank()) rootDocId
+      else resolveSafChildDocId(treeUri, rootDocId, startRelativePath) ?: return false
+
+    val queue = ArrayDeque<Pair<String, String>>()
+    queue.add(startDocId to startRelativePath)
+    val projection =
+      arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+        DocumentsContract.Document.COLUMN_SIZE,
+      )
+
+    var listedAny = false
+    while (queue.isNotEmpty()) {
+      currentCoroutineContext().ensureActive()
+      val (docId, relDir) = queue.removeFirst()
+      val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+      val newAudioEntries = mutableListOf<Triple<String, String, Long>>()
+      val lrcByStem = HashMap<String, String>()
+      var coverDocId: String? = null
+
+      val queryOk =
+        runCatching {
+          context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            listedAny = true
+            val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            while (cursor.moveToNext()) {
+              val childId = if (idIdx >= 0) cursor.getString(idIdx) ?: continue else continue
+              val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: continue else continue
+              if (name.startsWith(".")) continue
+              val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else ""
+              val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+              val childRel = if (relDir.isBlank()) name else "$relDir/$name"
+              when {
+                mime == DocumentsContract.Document.MIME_TYPE_DIR -> queue.add(childId to childRel)
+                mime.startsWith("audio/") || SmbRepository.isSupportedAudio(name) -> {
+                  val fileKey =
+                    PlaylistRepository.buildFileKey(
+                      sourceType = target.sourceType,
+                      sourceId = target.sourceId,
+                      host = target.sourceId,
+                      port = 0,
+                      shareName = target.displayName,
+                      relativePath = childRel,
+                    )
+                  seenFileKeys.add(fileKey)
+                  if (fileKey !in existingFileKeys && fileKey !in excludedFileKeys) {
+                    newAudioEntries.add(Triple(childId, name, size))
+                  }
+                }
+                name.lowercase(Locale.ROOT).endsWith(".lrc") ->
+                  lrcByStem[name.substringBeforeLast('.').lowercase(Locale.ROOT)] = childId
+                coverDocId == null && SmbRepository.isCoverImage(name) -> coverDocId = childId
+              }
+            }
+            true
+          } ?: false
+        }.getOrDefault(false)
+      if (!queryOk && !listedAny) return false
+
+      if (newAudioEntries.isNotEmpty()) {
+        val folderArt =
+          coverDocId?.let {
+            cacheContentCover(DocumentsContract.buildDocumentUriUsingTree(treeUri, it))
+          }
+        for ((audioDocId, name, size) in newAudioEntries) {
+          currentCoroutineContext().ensureActive()
+          val audioUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, audioDocId)
+          val audioRel = if (relDir.isBlank()) name else "$relDir/$name"
+          val stem = name.substringBeforeLast('.').lowercase(Locale.ROOT)
+          val sidecarLyrics =
+            lrcByStem[stem]?.let { lrcDocId ->
+              cacheContentLyrics(
+                target.sourceId,
+                audioRel,
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, lrcDocId),
+              )
+            }
+          newCandidates.add(
+            extractFromContentUri(
+              uri = audioUri,
+              fileName = name,
+              sizeBytes = size,
+              sourceType = target.sourceType,
+              sourceId = target.sourceId,
+              shareName = target.displayName,
+              relativePath = audioRel,
+              sourceFolderKey = target.folderKey,
+              folderFallbackArt = folderArt,
+              sidecarLyricsPath = sidecarLyrics,
+              isSingleFile = false,
+            )
+          )
+        }
+      }
+    }
+    return listedAny
+  }
+
+  /**
+   * Checks local & USB tracks for explicit pruning: returns IDs of tracks whose volume is
+   * unmounted/offline or whose backing file/content URI no longer exists.
+   */
+  suspend fun findOfflineOrMissingLocalTrackIds(tracks: List<TrackEntity>): Set<Long> =
+    withContext(Dispatchers.IO) {
+      val localTracks = tracks.filter { it.parsedSourceType != SourceType.SMB }
+      if (localTracks.isEmpty()) return@withContext emptySet()
+
+      val volumes = listStorageVolumes().associateBy { it.sourceId.lowercase(Locale.ROOT) }
+      val offlineIds = HashSet<Long>()
+      for (track in localTracks) {
+        currentCoroutineContext().ensureActive()
+        val uriStr = track.smbUri
+        val isAccessible =
+          when {
+            uriStr.startsWith("content://", ignoreCase = true) -> {
+              runCatching {
+                context.contentResolver.openAssetFileDescriptor(Uri.parse(uriStr), "r")?.use { true } ?: false
+              }.getOrDefault(false)
+            }
+            uriStr.startsWith("file://", ignoreCase = true) -> {
+              val path = Uri.parse(uriStr).path
+              !path.isNullOrBlank() && File(path).exists()
+            }
+            else -> {
+              val vol = volumes[track.sourceId.lowercase(Locale.ROOT)]
+              if (vol == null || !vol.isMounted) {
+                false
+              } else {
+                val mount = vol.mountPath
+                if (!mount.isNullOrBlank()) {
+                  File(mount, track.relativePath.replace('\\', '/').trimStart('/')).exists()
+                } else {
+                  false
+                }
+              }
+            }
+          }
+        if (!isAccessible) {
+          offlineIds.add(track.id)
+        }
+      }
+      offlineIds
     }
 
   private fun scanSingleFileTarget(

@@ -2,7 +2,7 @@
 
 Minimalist Kotlin + Jetpack Compose (Material 3) music player built for **Phones**, **Samsung DeX / Tablets**, **Google TV / Fire TV**, and **Android Auto**.
 
-Current build: **`v1.23`** — [`apk/ntmify_v1.23.apk`](apk/ntmify_v1.23.apk)
+Current build: **`v1.24`** — [`apk/ntmify_v1.24.apk`](apk/ntmify_v1.24.apk)
 
 ## Screenshots
 
@@ -21,16 +21,17 @@ Current build: **`v1.23`** — [`apk/ntmify_v1.23.apk`](apk/ntmify_v1.23.apk)
 
 - **Multiple audio sources:** Browse and play music from **SMB / TrueNAS network shares** (LAN discovery, Android local network picker, or manual IP), **local storage**, and **USB drives**.
 - **Randomized playlists:** Combine folders from any source into shuffled playlists; play any playlist with one tap and remove tracks directly from the player.
+- **Background rescan & prune:** Automatically checks playlists in the background after playback starts to pick up newly added files while skipping manually removed tracks. Each playlist also has **Rescan** and **Prune** buttons to refresh on demand or remove offline/missing entries.
 - **Synced lyrics:** Displays timed `.lrc` lyric lines directly with playback.
-- **Track info OSD:** Shows codec, bitrate/details, and full file path without clipping.
-- **Smart playback state:** Preserves pause state when switching between Player and Files; auto-starts only on fresh app launch or when selecting a new playlist.
-- **Display & UX:** Dark and light themes, keep-screen-on toggle, fullscreen artwork mode, discrete `NTMify` header and `vx.xx` version label, and bottom press-back-again exit notice.
+- **Track info OSD:** Shows codec, bitrate/details, and file location.
+- **Smooth transitions:** Crossfades artwork (including across different aspect ratios) and preloads upcoming tracks.
+- **Display & UX:** Dark and light themes, keep-screen-on toggle, fullscreen artwork mode, and press-back-again exit confirmation.
 
 ## Modes
 
-- **Phone (Portrait):** Large artwork-focused player with centered transport controls, top-row Remove & Info icons, collapsible playlist drawer, fullscreen mode (keeping `NTMify` and `vx.xx` visible), and a compact SMB folder browser.
-- **Samsung DeX / Tablet (Landscape):** Left navigation rail (`NTMify` top, `vx.xx` bottom) with split artwork, live lyrics, and live queue panel.
-- **Google TV / Fire TV:** Full D-pad focus navigation across rail, playlists, player controls, and folder browsing (keeping focus stable while folders load), plus a clean TV banner and double-back exit confirmation.
+- **Phone (Portrait):** Large artwork-focused player with centered transport controls, top-row Remove & Info icons, collapsible playlist drawer, fullscreen mode, and a compact SMB folder browser.
+- **Samsung DeX / Tablet (Landscape):** Left navigation rail with split artwork, live lyrics, and live queue panel.
+- **Google TV / Fire TV:** Full D-pad focus navigation across rail, playlists, player controls, and folder browsing, plus a TV banner and double-back exit confirmation.
 - **Android Auto:** Simplified 3-button transport bar (**Switch playlist**, **Play/Pause**, **Remove from playlist**) aligned with the Coolwalk small card and full player; steering-wheel media keys skip Next/Previous. Includes one-tap playable **Playlists** and a live-updating **Now playing** queue synced to the active track.
 
 ## Build & APKs

@@ -19,7 +19,7 @@ interface PlaylistDao {
 
   @Query(
     """
-    SELECT p.id, p.name, p.sourceLabel, p.isRandomMode, p.createdAt,
+    SELECT p.id, p.name, p.sourceLabel, p.isRandomMode, p.createdAt, p.lastScannedAt,
            COUNT(t.id) AS trackCount
     FROM playlists p
     LEFT JOIN tracks t ON p.id = t.playlistId
@@ -31,7 +31,7 @@ interface PlaylistDao {
 
   @Query(
     """
-    SELECT p.id, p.name, p.sourceLabel, p.isRandomMode, p.createdAt,
+    SELECT p.id, p.name, p.sourceLabel, p.isRandomMode, p.createdAt, p.lastScannedAt,
            COUNT(t.id) AS trackCount
     FROM playlists p
     LEFT JOIN tracks t ON p.id = t.playlistId
@@ -77,6 +77,9 @@ interface PlaylistDao {
   @Query("UPDATE playlists SET isRandomMode = :isRandom WHERE id = :playlistId")
   suspend fun setPlaylistRandomMode(playlistId: Long, isRandom: Boolean)
 
+  @Query("UPDATE playlists SET lastScannedAt = :timestamp WHERE id = :playlistId")
+  suspend fun updatePlaylistLastScannedAt(playlistId: Long, timestamp: Long)
+
   @Query("DELETE FROM playlists WHERE id = :playlistId")
   suspend fun deletePlaylist(playlistId: Long)
 
@@ -104,6 +107,9 @@ interface PlaylistDao {
 
   @Query("DELETE FROM tracks WHERE id = :trackId")
   suspend fun deleteTrackById(trackId: Long)
+
+  @Query("DELETE FROM tracks WHERE id IN (:trackIds)")
+  suspend fun deleteTracksByIds(trackIds: List<Long>)
 
   @Query("DELETE FROM tracks WHERE playlistId = :playlistId AND sourceFolderKey = :folderKey")
   suspend fun deleteTracksByFolderKey(playlistId: Long, folderKey: String)
@@ -139,6 +145,16 @@ interface PlaylistDao {
   @Query("DELETE FROM playlist_folders WHERE playlistId = :playlistId AND folderKey = :folderKey")
   suspend fun deletePlaylistFolderByKey(playlistId: Long, folderKey: String)
 
+  // Excluded tracks (remembered manual removals per playlist so rescans don't re-add them)
+  @Query("SELECT trackKey FROM excluded_tracks WHERE playlistId = :playlistId")
+  suspend fun getExcludedTrackKeys(playlistId: Long): List<String>
+
+  @Insert(onConflict = OnConflictStrategy.IGNORE)
+  suspend fun insertExcludedTrack(excluded: ExcludedTrackEntity)
+
+  @Query("DELETE FROM excluded_tracks WHERE playlistId = :playlistId AND trackKey = :trackKey")
+  suspend fun deleteExcludedTrack(playlistId: Long, trackKey: String)
+
   @Query("SELECT * FROM saved_hosts ORDER BY lastConnectedAt DESC")
   fun observeSavedHosts(): Flow<List<SavedHostEntity>>
 
@@ -154,9 +170,10 @@ interface PlaylistDao {
     PlaylistEntity::class,
     PlaylistFolderEntity::class,
     TrackEntity::class,
+    ExcludedTrackEntity::class,
     SavedHostEntity::class,
   ],
-  version = 3,
+  version = 4,
   exportSchema = false,
 )
 abstract class NtmifyDatabase : RoomDatabase() {
@@ -230,6 +247,32 @@ abstract class NtmifyDatabase : RoomDatabase() {
         }
       }
 
+    val MIGRATION_3_4 =
+      object : Migration(3, 4) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL(
+            "ALTER TABLE `playlists` ADD COLUMN `lastScannedAt` INTEGER NOT NULL DEFAULT 0"
+          )
+          db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `excluded_tracks` (
+              `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+              `playlistId` INTEGER NOT NULL,
+              `trackKey` TEXT NOT NULL,
+              `excludedAt` INTEGER NOT NULL,
+              FOREIGN KEY(`playlistId`) REFERENCES `playlists`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+            )
+            """.trimIndent()
+          )
+          db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_excluded_tracks_playlistId` ON `excluded_tracks` (`playlistId`)"
+          )
+          db.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS `index_excluded_tracks_playlistId_trackKey` ON `excluded_tracks` (`playlistId`, `trackKey`)"
+          )
+        }
+      }
+
     fun getInstance(context: Context): NtmifyDatabase {
       return instance
         ?: synchronized(this) {
@@ -239,7 +282,7 @@ abstract class NtmifyDatabase : RoomDatabase() {
               NtmifyDatabase::class.java,
               "ntmify_music.db",
             )
-              .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+              .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
               .build()
               .also { instance = it }
         }

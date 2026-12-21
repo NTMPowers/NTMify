@@ -11,6 +11,17 @@ data class CreatedPlaylistReport(
   val duplicatesSkipped: Int,
 )
 
+data class DiffRescanApplyReport(
+  val tracksAdded: Int,
+  val tracksRemoved: Int,
+  val updatedQueue: List<TrackEntity>,
+)
+
+data class PruneApplyReport(
+  val tracksRemoved: Int,
+  val updatedQueue: List<TrackEntity>,
+)
+
 class PlaylistRepository(private val dao: PlaylistDao) {
 
   val playlists: Flow<List<PlaylistSummary>> = dao.observePlaylists()
@@ -318,10 +329,187 @@ class PlaylistRepository(private val dao: PlaylistDao) {
 
   suspend fun removeTrack(track: TrackEntity) {
     dao.removeTrackAndReindex(track)
+    dao.insertExcludedTrack(
+      ExcludedTrackEntity(
+        playlistId = track.playlistId,
+        trackKey = buildTrackFileKey(track),
+      )
+    )
   }
 
   suspend fun restoreTrack(track: TrackEntity): Long {
+    dao.deleteExcludedTrack(track.playlistId, buildTrackFileKey(track))
     return dao.restoreTrackAtOrder(track)
+  }
+
+  suspend fun getExcludedTrackKeys(playlistId: Long): Set<String> =
+    dao.getExcludedTrackKeys(playlistId).toHashSet()
+
+  suspend fun markPlaylistScanned(playlistId: Long, timestamp: Long = System.currentTimeMillis()) {
+    dao.updatePlaylistLastScannedAt(playlistId, timestamp)
+  }
+
+  /**
+   * Applies a directory-listing diff scan result safely:
+   * - skips excluded tracks and duplicates already in the playlist
+   * - removes confirmed missing tracks (except [activeTrackId] if currently playing)
+   * - inserts newly discovered tracks randomly into the unplayed tail after [activeTrackId]
+   *   so playback order and current track position never jump
+   */
+  suspend fun applyDiffRescan(
+    playlistId: Long,
+    newCandidates: List<ScannedTrackCandidate>,
+    missingTrackIds: Set<Long>,
+    activeTrackId: Long?,
+    scannedAt: Long = System.currentTimeMillis(),
+  ): DiffRescanApplyReport {
+    val playlist = dao.getPlaylist(playlistId)
+      ?: return DiffRescanApplyReport(0, 0, emptyList())
+    val existing = dao.getTracks(playlistId)
+    val excludedKeys = dao.getExcludedTrackKeys(playlistId).toHashSet()
+
+    val safeMissingIds =
+      missingTrackIds
+        .filter { id -> id != activeTrackId }
+        .toHashSet()
+    val surviving = existing.filter { it.id !in safeMissingIds }
+
+    val existingFileKeys = surviving.mapTo(HashSet()) { buildTrackFileKey(it) }
+    val existingDedupeKeys =
+      surviving.mapTo(HashSet()) { track ->
+        TrackDeduplicator.buildDedupeKey(
+          ScannedTrackCandidate(
+            smbUri = track.smbUri,
+            host = track.host,
+            port = track.port,
+            shareName = track.shareName,
+            relativePath = track.relativePath,
+            fileName = track.fileName,
+            title = track.title,
+            artist = track.artist,
+            album = track.album,
+            hasTagTitle = track.hasTagTitle,
+            hasTagArtist = track.hasTagArtist,
+            durationMs = track.durationMs,
+            fileSizeBytes = track.fileSizeBytes,
+            artworkPath = track.artworkPath,
+            sourceFolderKey = track.sourceFolderKey,
+            lyricsPath = track.lyricsPath,
+            sourceType = track.parsedSourceType,
+            sourceId = track.sourceId,
+            fallbackHost = track.fallbackHost,
+            isSingleFile = track.isSingleFile,
+          )
+        )
+      }
+
+    val filteredNew =
+      newCandidates.filter { candidate ->
+        val fileKey = buildTrackFileKey(candidate)
+        if (fileKey in excludedKeys || fileKey in existingFileKeys) return@filter false
+        val dedupeKey = TrackDeduplicator.buildDedupeKey(candidate)
+        if (dedupeKey in existingDedupeKeys) return@filter false
+        existingFileKeys.add(fileKey)
+        existingDedupeKeys.add(dedupeKey)
+        true
+      }
+
+    val actuallyRemovedIds = existing.filter { it.id in safeMissingIds }.map { it.id }
+    if (actuallyRemovedIds.isNotEmpty()) {
+      actuallyRemovedIds.chunked(400).forEach { chunk -> dao.deleteTracksByIds(chunk) }
+    }
+
+    var addedCount = 0
+    if (filteredNew.isNotEmpty()) {
+      val startOriginal = (surviving.maxOfOrNull { it.originalOrder } ?: -1) + 1
+      val startPlay = (surviving.maxOfOrNull { it.playOrder } ?: -1) + 1
+      val newEntities =
+        filteredNew.mapIndexed { offset, c ->
+          TrackEntity(
+            playlistId = playlistId,
+            smbUri = c.smbUri,
+            host = c.host,
+            port = c.port,
+            shareName = c.shareName,
+            relativePath = c.relativePath,
+            fileName = c.fileName,
+            title = c.title,
+            artist = c.artist,
+            album = c.album,
+            hasTagTitle = c.hasTagTitle,
+            hasTagArtist = c.hasTagArtist,
+            durationMs = c.durationMs,
+            fileSizeBytes = c.fileSizeBytes,
+            artworkPath = c.artworkPath,
+            originalOrder = startOriginal + offset,
+            playOrder = startPlay + offset,
+            sourceFolderKey = c.sourceFolderKey,
+            lyricsPath = c.lyricsPath,
+            sourceType = c.sourceType.name,
+            sourceId = c.sourceId.ifBlank { defaultSourceId(c.sourceType, c.host, c.port) },
+            fallbackHost = c.fallbackHost,
+            isSingleFile = c.isSingleFile,
+          )
+        }
+      dao.insertTracks(newEntities)
+      addedCount = newEntities.size
+    }
+
+    val updatedQueue =
+      if (addedCount > 0 || actuallyRemovedIds.isNotEmpty()) {
+        val currentTracks = dao.getTracks(playlistId)
+        val newlyInsertedIds =
+          if (addedCount > 0) {
+            val survivingIdSet = surviving.mapTo(HashSet()) { it.id }
+            currentTracks.filter { it.id !in survivingIdSet }.mapTo(HashSet()) { it.id }
+          } else emptySet()
+
+        val reordered =
+          if (playlist.isRandomMode && newlyInsertedIds.isNotEmpty()) {
+            val anchorIdx =
+              activeTrackId?.let { id -> currentTracks.indexOfFirst { it.id == id } } ?: -1
+            val splitAt = if (anchorIdx >= 0) anchorIdx + 1 else 0
+            val playedAndActive = currentTracks.take(splitAt).filter { it.id !in newlyInsertedIds }
+            val existingTail = currentTracks.drop(splitAt).filter { it.id !in newlyInsertedIds }
+            val newTracks = currentTracks.filter { it.id in newlyInsertedIds }
+            val mixedTail = (existingTail + newTracks).shuffled()
+            (playedAndActive + mixedTail).mapIndexed { idx, t -> t.copy(playOrder = idx) }
+          } else {
+            currentTracks.mapIndexed { idx, t -> t.copy(playOrder = idx) }
+          }
+        dao.updatePlayOrders(reordered.map { it.id to it.playOrder })
+        reordered
+      } else {
+        existing
+      }
+
+    dao.updatePlaylistLastScannedAt(playlistId, scannedAt)
+    return DiffRescanApplyReport(
+      tracksAdded = addedCount,
+      tracksRemoved = actuallyRemovedIds.size,
+      updatedQueue = updatedQueue,
+    )
+  }
+
+  /**
+   * Permanently removes offline/missing/timed-out tracks from a playlist without adding them
+   * to the exclusion list (so if a source ever returns later, a rescan can pick them up again).
+   */
+  suspend fun pruneTracks(playlistId: Long, unavailableTrackIds: Set<Long>): PruneApplyReport {
+    val existing = dao.getTracks(playlistId)
+    val toRemove = existing.filter { it.id in unavailableTrackIds }.map { it.id }
+    if (toRemove.isEmpty()) {
+      return PruneApplyReport(tracksRemoved = 0, updatedQueue = existing)
+    }
+    toRemove.chunked(400).forEach { chunk -> dao.deleteTracksByIds(chunk) }
+    val remaining = dao.getTracks(playlistId).mapIndexed { idx, t -> t.copy(playOrder = idx) }
+    if (remaining.isNotEmpty()) {
+      dao.updatePlayOrders(remaining.map { it.id to it.playOrder })
+    }
+    return PruneApplyReport(
+      tracksRemoved = toRemove.size,
+      updatedQueue = remaining,
+    )
   }
 
   suspend fun upsertSavedHost(host: SavedHostEntity) {
@@ -336,4 +524,53 @@ class PlaylistRepository(private val dao: PlaylistDao) {
       SourceType.USB -> host.uppercase()
       SourceType.SMB -> "$host:$port".lowercase()
     }
+
+  companion object {
+    fun buildTrackFileKey(track: TrackEntity): String =
+      buildFileKey(
+        sourceType = track.parsedSourceType,
+        sourceId = track.sourceId.ifBlank {
+          when (track.parsedSourceType) {
+            SourceType.LOCAL -> "primary"
+            SourceType.USB -> track.host
+            SourceType.SMB -> "${track.host}:${track.port}"
+          }
+        },
+        host = track.host,
+        port = track.port,
+        shareName = track.shareName,
+        relativePath = track.relativePath,
+      )
+
+    fun buildTrackFileKey(candidate: ScannedTrackCandidate): String =
+      buildFileKey(
+        sourceType = candidate.sourceType,
+        sourceId = candidate.sourceId.ifBlank {
+          when (candidate.sourceType) {
+            SourceType.LOCAL -> "primary"
+            SourceType.USB -> candidate.host
+            SourceType.SMB -> "${candidate.host}:${candidate.port}"
+          }
+        },
+        host = candidate.host,
+        port = candidate.port,
+        shareName = candidate.shareName,
+        relativePath = candidate.relativePath,
+      )
+
+    fun buildFileKey(
+      sourceType: SourceType,
+      sourceId: String,
+      host: String,
+      port: Int,
+      shareName: String,
+      relativePath: String,
+    ): String {
+      val normRel = relativePath.replace('\\', '/').trim('/').lowercase()
+      val normShare = shareName.replace('\\', '/').trim('/').lowercase()
+      val normHost = host.trim().lowercase()
+      val normSourceId = sourceId.trim().lowercase()
+      return "${sourceType.name}|$normSourceId|$normHost|$port|$normShare|$normRel"
+    }
+  }
 }

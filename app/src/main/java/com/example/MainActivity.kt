@@ -1,12 +1,14 @@
 package com.example
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
@@ -31,6 +33,9 @@ import com.example.ui.theme.NtmifyTheme
 class MainActivity : ComponentActivity() {
 
   private var fullscreenActive: Boolean = true
+  private var keepScreenOnActive: Boolean = false
+  private var activityResumed: Boolean = false
+  private var screenWakeLock: PowerManager.WakeLock? = null
   private lateinit var app: NtmifyApplication
   private var activeViewModel: NtmifyViewModel? = null
 
@@ -43,6 +48,7 @@ class MainActivity : ComponentActivity() {
     const val SCAN_HOLD_THRESHOLD_MS = 450L
     const val SCAN_REPEAT_INTERVAL_MS = 250L
     const val SCAN_STEP_MS = 10_000L
+    const val SCREEN_WAKELOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -103,12 +109,10 @@ class MainActivity : ComponentActivity() {
 
       // Keep screen awake whenever Keep Screen On is enabled AND music is playing
       val keepScreenOn = uiState.shouldKeepScreenOn
-      LaunchedEffect(keepScreenOn) {
-        if (keepScreenOn) {
-          window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-          window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
+      val currentTrackId = uiState.currentTrack?.id
+      LaunchedEffect(keepScreenOn, currentTrackId) {
+        keepScreenOnActive = keepScreenOn
+        applyKeepScreenOn(keepScreenOn, renewWakeLock = true)
       }
 
       val isSystemDark = isSystemInDarkTheme()
@@ -134,19 +138,25 @@ class MainActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
+    activityResumed = true
     if (::app.isInitialized) {
       app.playbackController.reconnectIfNeeded()
     }
+    applyKeepScreenOn(keepScreenOnActive, renewWakeLock = true)
     applyFullscreen(fullscreenActive)
     window.decorView.post { applyFullscreen(fullscreenActive) }
   }
 
   override fun onPause() {
+    activityResumed = false
+    releaseScreenWakeLock()
     cancelPendingScanKey()
     super.onPause()
   }
 
   override fun onDestroy() {
+    activityResumed = false
+    releaseScreenWakeLock()
     cancelPendingScanKey()
     if (isFinishing && !isChangingConfigurations) {
       runCatching {
@@ -174,7 +184,44 @@ class MainActivity : ComponentActivity() {
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
     if (hasFocus) {
+      applyKeepScreenOn(keepScreenOnActive, renewWakeLock = false)
       applyFullscreen(fullscreenActive)
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun applyKeepScreenOn(enabled: Boolean, renewWakeLock: Boolean) {
+    if (enabled) {
+      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      window.decorView.keepScreenOn = true
+      if (activityResumed) {
+        runCatching {
+          val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+          if (pm != null) {
+            val wl =
+              screenWakeLock
+                ?: pm.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE,
+                    "ntmify:keep_screen_on",
+                  )
+                  .apply { setReferenceCounted(false) }
+                  .also { screenWakeLock = it }
+            if (renewWakeLock || !wl.isHeld) {
+              wl.acquire(SCREEN_WAKELOCK_TIMEOUT_MS)
+            }
+          }
+        }
+      }
+    } else {
+      window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      window.decorView.keepScreenOn = false
+      releaseScreenWakeLock()
+    }
+  }
+
+  private fun releaseScreenWakeLock() {
+    runCatching {
+      screenWakeLock?.let { if (it.isHeld) it.release() }
     }
   }
 
