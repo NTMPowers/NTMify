@@ -173,9 +173,14 @@ fun PlayerAndQueuePane(
     return
   }
 
+  val isTv = rememberIsTelevision()
   var showLyrics by remember { mutableStateOf(false) }
   var showTrackInfo by remember { mutableStateOf(false) }
   var playlistExpanded by remember { mutableStateOf(false) }
+  val infoButtonFocusRequester = remember { FocusRequester() }
+  val onMoveLeftFromQueue: () -> Boolean = {
+    runCatching { infoButtonFocusRequester.requestFocus() }.isSuccess
+  }
 
   LaunchedEffect(uiState.currentTrack?.id) {
     if (uiState.currentTrack == null) showTrackInfo = false
@@ -188,7 +193,8 @@ fun PlayerAndQueuePane(
           if (uiState.currentTrack != null) {
             val openingLyrics = !showLyrics
             showLyrics = openingLyrics
-            if (openingLyrics) {
+            if (openingLyrics && showTrackInfo) {
+              if (isTv) runCatching { infoButtonFocusRequester.requestFocus() }
               showTrackInfo = false
             }
             if (playlistExpanded) {
@@ -198,7 +204,12 @@ fun PlayerAndQueuePane(
         }
         UiEvent.RemoteMenuHold -> {
           if (uiState.currentTrack != null) {
-            showTrackInfo = !showTrackInfo
+            if (showTrackInfo) {
+              if (isTv) runCatching { infoButtonFocusRequester.requestFocus() }
+              showTrackInfo = false
+            } else {
+              showTrackInfo = true
+            }
             if (playlistExpanded) {
               playlistExpanded = false
             }
@@ -246,11 +257,6 @@ fun PlayerAndQueuePane(
       kotlinx.coroutines.delay(50L)
       runCatching { playPauseFocusRequester.requestFocus() }
     }
-  }
-
-  val infoButtonFocusRequester = remember { FocusRequester() }
-  val onMoveLeftFromQueue: () -> Boolean = {
-    runCatching { infoButtonFocusRequester.requestFocus() }.isSuccess
   }
 
   BoxWithConstraints(modifier = modifier.fillMaxSize()) {
@@ -446,23 +452,10 @@ private fun NowPlayingStage(
   val infoCardFocusRequester = remember { FocusRequester() }
 
   val closeTrackInfo: (Boolean) -> Unit = { refocusInfoButton ->
-    onSetShowTrackInfo(false)
     if (refocusInfoButton && isTv) {
       runCatching { infoButtonFocusRequester.requestFocus() }
     }
-  }
-
-  var wasShowingTrackInfo by remember { mutableStateOf(false) }
-  LaunchedEffect(showTrackInfo) {
-    if (showTrackInfo) {
-      wasShowingTrackInfo = true
-    } else if (wasShowingTrackInfo) {
-      wasShowingTrackInfo = false
-      if (isTv) {
-        kotlinx.coroutines.delay(16L)
-        runCatching { infoButtonFocusRequester.requestFocus() }
-      }
-    }
+    onSetShowTrackInfo(false)
   }
 
   BackHandler(enabled = showTrackInfo) {

@@ -142,6 +142,10 @@ fun NtmifyApp(
           osdNoticeText = event.text
           osdNoticeSeq++
         }
+        UiEvent.DismissUndoOsd -> {
+          undoOsdTrack = null
+          viewModel.isUndoOsdActive = false
+        }
         UiEvent.RemoteMenuTap,
         UiEvent.RemoteMenuHold -> Unit
       }
@@ -159,6 +163,7 @@ fun NtmifyApp(
     if (undoOsdSeq > 0) {
       delay(4_000L)
       undoOsdTrack = null
+      viewModel.isUndoOsdActive = false
     }
   }
 
@@ -645,6 +650,9 @@ fun NtmifyApp(
         }
         }
         val activeUndoTrack = if (showExitConfirm) null else undoOsdTrack
+        LaunchedEffect(activeUndoTrack) {
+          viewModel.isUndoOsdActive = activeUndoTrack != null
+        }
         val bottomOsdMessage =
           when {
             showExitConfirm -> "Press back again to exit"

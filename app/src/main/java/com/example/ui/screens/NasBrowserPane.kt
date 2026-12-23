@@ -26,7 +26,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -57,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,6 +71,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -150,7 +154,9 @@ fun NasBrowserPane(
   val rootBreadcrumbFocusRequester = remember { FocusRequester() }
   val includeFolderFocusRequester = remember { FocusRequester() }
   val firstEntryFocusRequester = remember { FocusRequester() }
+  val firstVisibleEntryFocusRequester = remember { FocusRequester() }
   val cancelScanFocusRequester = remember { FocusRequester() }
+  val entryListState = rememberLazyListState()
   var lastSettledNavKey by remember { mutableStateOf<String?>(null) }
   var lastHandledFileTrigger by remember { mutableStateOf(0) }
   var showManualConnectDialog by remember { mutableStateOf(false) }
@@ -253,25 +259,75 @@ fun NasBrowserPane(
   val isNavReady =
     !nasState.isLoadingEntries && (isRootNav || nasState.completedLoadKey == navStateKey)
 
+  val focusFirstVisibleEntry: () -> Boolean = {
+    if (nasState.entries.isEmpty()) {
+      false
+    } else if (entryListState.firstVisibleItemIndex == 0) {
+      runCatching { firstEntryFocusRequester.requestFocus() }.isSuccess ||
+        runCatching { firstVisibleEntryFocusRequester.requestFocus() }.isSuccess
+    } else {
+      runCatching { firstVisibleEntryFocusRequester.requestFocus() }.isSuccess ||
+        runCatching { firstEntryFocusRequester.requestFocus() }.isSuccess
+    }
+  }
+
+  val focusCurrentContentTarget: () -> Boolean = {
+    when {
+      nasState.selectedVolume != null || nasState.selectedShare != null -> {
+        if (nasState.entries.isNotEmpty()) {
+          focusFirstVisibleEntry()
+        } else {
+          runCatching { includeFolderFocusRequester.requestFocus() }.isSuccess
+        }
+      }
+      nasState.selectedHost != null -> {
+        if (nasState.shares.isNotEmpty()) {
+          runCatching { firstShareFocusRequester.requestFocus() }.isSuccess
+        } else {
+          runCatching { backButtonFocusRequester.requestFocus() }.isSuccess
+        }
+      }
+      nasState.activeSourceTab == SourceType.SMB -> {
+        if (hasHosts) {
+          runCatching { firstHostFocusRequester.requestFocus() }.isSuccess
+        } else {
+          runCatching { tabSharesFocusRequester.requestFocus() }.isSuccess
+        }
+      }
+      activeRootVolumes.isNotEmpty() -> {
+        runCatching { firstVolumeFocusRequester.requestFocus() }.isSuccess
+      }
+      else -> {
+        runCatching { activeTabFocusRequester.requestFocus() }.isSuccess
+      }
+    }
+  }
+
   // Single calm focus controller for TV: NEVER move focus while a host, share, or folder is loading.
   // Once loading completes for the active path (or the user explicitly enters Files from the rail),
-  // transfer focus ONCE directly to the target row/control.
+  // reset folder scroll to top and transfer focus ONCE directly to the target row/control.
   LaunchedEffect(navStateKey, isNavReady, focusFirstFileTrigger) {
     if (!isTv) return@LaunchedEffect
     val explicitTrigger = focusFirstFileTrigger > lastHandledFileTrigger
     if (!isNavReady) return@LaunchedEffect
     if (!explicitTrigger && lastSettledNavKey == navStateKey) return@LaunchedEffect
 
+    val navChanged = lastSettledNavKey != navStateKey
     if (explicitTrigger) {
       lastHandledFileTrigger = focusFirstFileTrigger
     }
     lastSettledNavKey = navStateKey
 
-    requestFocusAcrossFrames(maxFrames = 8) {
+    if ((nasState.selectedVolume != null || nasState.selectedShare != null) && navChanged) {
+      entryListState.scrollToItem(0)
+    }
+
+    requestFocusAcrossFrames(maxFrames = 16) {
       when {
         nasState.selectedVolume != null || nasState.selectedShare != null -> {
           if (nasState.entries.isNotEmpty()) {
-            runCatching { firstEntryFocusRequester.requestFocus() }.isSuccess
+            runCatching { firstEntryFocusRequester.requestFocus() }.isSuccess ||
+              runCatching { firstVisibleEntryFocusRequester.requestFocus() }.isSuccess
           } else {
             runCatching { includeFolderFocusRequester.requestFocus() }.isSuccess
           }
@@ -315,17 +371,28 @@ fun NasBrowserPane(
 
   BoxWithConstraints(modifier = modifier.fillMaxSize().focusGroup()) {
     // Always-mounted, invisible focus parking anchor used on TV during async folder/share loads.
+    // Redirects immediately when not loading so D-pad focus can never get trapped here.
     Box(
       modifier =
         Modifier.size(1.dp)
+          .align(Alignment.BottomEnd)
           .focusRequester(focusAnchorRequester)
+          .onFocusChanged { state ->
+            if (isTv && state.isFocused && isNavReady) {
+              focusCurrentContentTarget()
+            }
+          }
           .onPreviewKeyEvent { ev ->
-            if (isTv && ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionLeft) {
-              onMoveLeftToRail()
-            } else if (nasState.isLoadingEntries && ev.type == KeyEventType.KeyDown && ev.key != Key.Back) {
-              true
-            } else {
-              false
+            if (!isTv || ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            when {
+              ev.key == Key.DirectionLeft -> onMoveLeftToRail()
+              nasState.isLoadingEntries && ev.key != Key.Back -> true
+              ev.key == Key.DirectionDown || ev.key == Key.DirectionRight ->
+                focusCurrentContentTarget()
+              ev.key == Key.DirectionUp ->
+                if (isInsideSource) runCatching { backButtonFocusRequester.requestFocus() }.isSuccess
+                else runCatching { activeTabFocusRequester.requestFocus() }.isSuccess
+              else -> false
             }
           }
           .focusable(),
@@ -800,9 +867,12 @@ fun NasBrowserPane(
             onToggleCurrentFolderSelection = onToggleCurrentFolderSelection,
             onOpenFolder = { name -> parkFocusAndRun { onOpenFolder(name) } },
             onToggleEntrySelection = onToggleEntrySelection,
+            listState = entryListState,
             rootBreadcrumbFocusRequester = rootBreadcrumbFocusRequester,
             includeFolderFocusRequester = includeFolderFocusRequester,
             firstEntryFocusRequester = firstEntryFocusRequester,
+            firstVisibleEntryFocusRequester = firstVisibleEntryFocusRequester,
+            onFocusFirstVisibleEntry = focusFirstVisibleEntry,
             moveLeftEdgeModifier = moveLeftEdgeModifier,
             onMoveUpFromBreadcrumbs = {
               if (showActionBar) runCatching { targetBarFocusRequester.requestFocus() }.isSuccess
@@ -1145,9 +1215,12 @@ fun NasBrowserPane(
             onToggleCurrentFolderSelection = onToggleCurrentFolderSelection,
             onOpenFolder = { name -> parkFocusAndRun { onOpenFolder(name) } },
             onToggleEntrySelection = onToggleEntrySelection,
+            listState = entryListState,
             rootBreadcrumbFocusRequester = rootBreadcrumbFocusRequester,
             includeFolderFocusRequester = includeFolderFocusRequester,
             firstEntryFocusRequester = firstEntryFocusRequester,
+            firstVisibleEntryFocusRequester = firstVisibleEntryFocusRequester,
+            onFocusFirstVisibleEntry = focusFirstVisibleEntry,
             moveLeftEdgeModifier = moveLeftEdgeModifier,
             onMoveUpFromBreadcrumbs = {
               if (showActionBar) runCatching { targetBarFocusRequester.requestFocus() }.isSuccess
@@ -1202,24 +1275,26 @@ private fun UnifiedDirectoryBrowser(
   onToggleCurrentFolderSelection: () -> Unit,
   onOpenFolder: (String) -> Unit,
   onToggleEntrySelection: (SmbDirectoryItem) -> Unit,
+  listState: LazyListState,
   rootBreadcrumbFocusRequester: FocusRequester,
   includeFolderFocusRequester: FocusRequester,
   firstEntryFocusRequester: FocusRequester,
+  firstVisibleEntryFocusRequester: FocusRequester,
+  onFocusFirstVisibleEntry: () -> Boolean,
   moveLeftEdgeModifier: Modifier,
   onMoveUpFromBreadcrumbs: () -> Boolean,
   onMoveUpFromIncludeFolder: () -> Boolean,
   isTv: Boolean,
 ) {
   val currentChecked = currentFolderKey != null && currentFolderKey in selectedFolders
+  val firstVisibleIndex by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex } }
 
   val breadcrumbKeyModifier =
     Modifier.onPreviewKeyEvent { ev ->
       if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
       when (ev.key) {
         Key.DirectionUp -> onMoveUpFromBreadcrumbs()
-        Key.DirectionDown ->
-          if (entries.isNotEmpty()) runCatching { firstEntryFocusRequester.requestFocus() }.isSuccess
-          else false
+        Key.DirectionDown -> onFocusFirstVisibleEntry()
         else -> false
       }
     }
@@ -1279,9 +1354,7 @@ private fun UnifiedDirectoryBrowser(
             if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
             when (ev.key) {
               Key.DirectionUp -> onMoveUpFromIncludeFolder()
-              Key.DirectionDown ->
-                if (entries.isNotEmpty()) runCatching { firstEntryFocusRequester.requestFocus() }.isSuccess
-                else false
+              Key.DirectionDown -> onFocusFirstVisibleEntry()
               else -> false
             }
           }
@@ -1322,6 +1395,7 @@ private fun UnifiedDirectoryBrowser(
   }
 
   LazyColumn(
+    state = listState,
     contentPadding = PaddingValues(vertical = if (isCompact) 2.dp else 8.dp),
     verticalArrangement = Arrangement.spacedBy(if (isCompact) 0.dp else 4.dp),
     modifier = Modifier.fillMaxSize().testTag("nas_directory_list"),
@@ -1343,6 +1417,11 @@ private fun UnifiedDirectoryBrowser(
           Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .then(if (index == 0) Modifier.focusRequester(firstEntryFocusRequester) else Modifier)
+            .then(
+              if (index == firstVisibleIndex) {
+                Modifier.focusRequester(firstVisibleEntryFocusRequester)
+              } else Modifier
+            )
             .then(moveUpFromFirst)
             .tvFocusRing(RoundedCornerShape(10.dp))
             .clickable {

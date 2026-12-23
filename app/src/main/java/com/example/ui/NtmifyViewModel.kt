@@ -129,6 +129,7 @@ sealed interface UiEvent {
   data class OsdNotice(val text: String) : UiEvent
   data object RemoteMenuTap : UiEvent
   data object RemoteMenuHold : UiEvent
+  data object DismissUndoOsd : UiEvent
 }
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
@@ -478,6 +479,16 @@ class NtmifyViewModel(
           }
         }
       }
+  }
+
+  @Volatile
+  var isUndoOsdActive: Boolean = false
+
+  fun confirmUndoFromOsd() {
+    if (!isUndoOsdActive) return
+    isUndoOsdActive = false
+    undoLastRemove()
+    _events.tryEmit(UiEvent.DismissUndoOsd)
   }
 
   val currentDestination: AppDestination

@@ -10,6 +10,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,9 +32,18 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -45,7 +55,11 @@ import com.example.R
 import com.example.lyrics.ParsedLyrics
 import com.example.playback.PlaybackProgress
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
+private const val LYRIC_DISPLAY_LEAD_MS = 120L
+
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun SyncedLyricsPanel(
   lyricsFlow: StateFlow<ParsedLyrics>,
@@ -56,11 +70,20 @@ fun SyncedLyricsPanel(
   val lyrics by lyricsFlow.collectAsStateWithLifecycle()
   val progress by progressFlow.collectAsStateWithLifecycle()
   val listState = rememberLazyListState()
+  val activeLineFocusRequester = remember { FocusRequester() }
+  val scope = rememberCoroutineScope()
+  var didInitialScroll by remember(lyrics.lines.size) { mutableStateOf(false) }
 
-  val activeIndex = lyrics.activeLineIndexAt(progress.positionMs)
+  val activeIndex = lyrics.activeLineIndexAt(progress.positionMs + LYRIC_DISPLAY_LEAD_MS)
+  val targetFocusIndex = if (lyrics.isSynced && activeIndex >= 0) activeIndex else 0
 
   LaunchedEffect(activeIndex, lyrics.lines.size) {
-    if (activeIndex >= 0 && lyrics.lines.isNotEmpty()) {
+    if (lyrics.lines.isEmpty()) return@LaunchedEffect
+    if (!didInitialScroll) {
+      didInitialScroll = true
+      val scrollTarget = if (activeIndex >= 0) (activeIndex - 2).coerceAtLeast(0) else 0
+      listState.scrollToItem(scrollTarget)
+    } else if (activeIndex >= 0) {
       listState.animateScrollToItem((activeIndex - 2).coerceAtLeast(0))
     }
   }
@@ -106,7 +129,7 @@ fun SyncedLyricsPanel(
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Text(
-            text = if (lyrics.isSynced) "Synced lyrics (select a line to seek)" else "Lyrics (unsynced)",
+            text = if (lyrics.isSynced) "Synced lyrics" else "Lyrics (unsynced)",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -116,7 +139,25 @@ fun SyncedLyricsPanel(
           state = listState,
           contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
           verticalArrangement = Arrangement.spacedBy(6.dp),
-          modifier = Modifier.fillMaxSize().testTag("lyrics_list"),
+          modifier =
+            Modifier.fillMaxSize()
+              .focusProperties {
+                onEnter = {
+                  val isVisible =
+                    listState.layoutInfo.visibleItemsInfo.any { it.index == targetFocusIndex }
+                  if (isVisible) {
+                    runCatching { activeLineFocusRequester.requestFocus() }
+                  } else {
+                    scope.launch {
+                      listState.scrollToItem((targetFocusIndex - 2).coerceAtLeast(0))
+                      withFrameNanos {}
+                      runCatching { activeLineFocusRequester.requestFocus() }
+                    }
+                  }
+                }
+              }
+              .focusGroup()
+              .testTag("lyrics_list"),
         ) {
           itemsIndexed(
             items = lyrics.lines,
@@ -134,6 +175,13 @@ fun SyncedLyricsPanel(
             Box(
               modifier =
                 Modifier.fillMaxWidth()
+                  .then(
+                    if (index == targetFocusIndex) {
+                      Modifier.focusRequester(activeLineFocusRequester)
+                    } else {
+                      Modifier
+                    }
+                  )
                   .clip(RoundedCornerShape(10.dp))
                   .tvFocusRing(RoundedCornerShape(10.dp))
                   .clickable(enabled = line.isTimed) { onSeekTo(line.timeMs) }
@@ -167,7 +215,7 @@ fun LiveLyricCaption(
 ) {
   val lyrics by lyricsFlow.collectAsStateWithLifecycle()
   val progress by progressFlow.collectAsStateWithLifecycle()
-  val idx = if (lyrics.isSynced) lyrics.activeLineIndexAt(progress.positionMs) else 0
+  val idx = if (lyrics.isSynced) lyrics.activeLineIndexAt(progress.positionMs + LYRIC_DISPLAY_LEAD_MS) else 0
   val lineText =
     when {
       lyrics.lines.isEmpty() -> ""

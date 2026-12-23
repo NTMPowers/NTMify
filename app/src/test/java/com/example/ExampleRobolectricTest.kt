@@ -235,7 +235,7 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("lyrics_toggle_button").assertDoesNotExist()
     composeTestRule.onNodeWithTag("live_lyric_caption").assertIsDisplayed().performClick()
     composeTestRule.onNodeWithTag("synced_lyrics_panel").assertIsDisplayed()
-    composeTestRule.onNodeWithText("Synced lyrics (select a line to seek)").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Synced lyrics").assertIsDisplayed()
     composeTestRule.onNodeWithTag("lyrics_close_button").assertDoesNotExist()
     composeTestRule.onNodeWithText("Show artwork", ignoreCase = true).assertDoesNotExist()
 

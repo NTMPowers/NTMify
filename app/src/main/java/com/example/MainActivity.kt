@@ -1,8 +1,10 @@
 package com.example
 
 import android.Manifest
+import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -47,6 +49,7 @@ class MainActivity : ComponentActivity() {
   private var isMenuKeyDown = false
   private var isHoldingMenuKey = false
   private var menuHoldRunnable: Runnable? = null
+  private var swallowUndoKeyCode: Int? = null
 
   private companion object {
     const val SCAN_HOLD_THRESHOLD_MS = 450L
@@ -163,6 +166,7 @@ class MainActivity : ComponentActivity() {
     releaseScreenWakeLock()
     cancelPendingScanKey()
     cancelPendingMenuKey()
+    swallowUndoKeyCode = null
     super.onPause()
   }
 
@@ -172,7 +176,15 @@ class MainActivity : ComponentActivity() {
     releaseScreenWakeLock()
     cancelPendingScanKey()
     cancelPendingMenuKey()
+    swallowUndoKeyCode = null
     super.onDestroy()
+  }
+
+  private fun isTelevisionDevice(): Boolean {
+    val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+    val isTvMode = uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+    val hasLeanback = packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    return isTvMode || hasLeanback
   }
 
   private fun cancelPendingScanKey() {
@@ -235,6 +247,28 @@ class MainActivity : ComponentActivity() {
 
   override fun dispatchKeyEvent(event: KeyEvent): Boolean {
     val keyCode = event.keyCode
+    val isUndoKey =
+      keyCode == KeyEvent.KEYCODE_BACK ||
+        keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+        keyCode == KeyEvent.KEYCODE_ENTER ||
+        keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+    if (isUndoKey && swallowUndoKeyCode == keyCode) {
+      if (event.action == KeyEvent.ACTION_UP) {
+        swallowUndoKeyCode = null
+      }
+      return true
+    }
+    if (isUndoKey && isTelevisionDevice()) {
+      val vm = activeViewModel
+      if (vm != null && vm.isUndoOsdActive) {
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+          swallowUndoKeyCode = keyCode
+          vm.confirmUndoFromOsd()
+        }
+        return true
+      }
+    }
+
     // Scan (Fast-Forward / Rewind) buttons default to skipping tracks on a short press
     // and only scan (seek +/-10s repeatedly) while held down.
     if (
