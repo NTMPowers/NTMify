@@ -172,6 +172,11 @@ class NtmifyViewModel(
   private var hasNotifiedAllUnavailable = false
   private val lyricsCheckedTrackIds = HashSet<Long>()
   private val busyPlaylistActionsFlow = MutableStateFlow<Map<Long, String>>(emptyMap())
+  private val isPreparingInitialQueueFlow =
+    MutableStateFlow(
+      ((appContext.applicationContext as? NtmifyApplication)?.hasPerformedInitialRandomize != true) &&
+        queueCoordinator.getSize() == 0
+    )
 
   private val activePlaylistIdFlow =
     combine(playlistRepository.playlists, preferencesRepository.preferences) { lists, prefs ->
@@ -251,38 +256,52 @@ class NtmifyViewModel(
       AuxUiTuple(prefs, scrollTrigger, isFullscreen, unavailableKeys, busyActions)
     }
 
+  private val filterAndPrepFlow =
+    combine(appliedFilterFlow, isPreparingInitialQueueFlow) { appliedFilter, isPreparing ->
+      appliedFilter to isPreparing
+    }
+
   val uiState: StateFlow<NtmifyUiState> =
     combine(
       destinationFlow,
       queueSnapshotFlow,
       playbackController.state,
       auxTupleFlow,
-      appliedFilterFlow,
-    ) { dest, queue, playback, aux, appliedFilter ->
+      filterAndPrepFlow,
+    ) { dest, queue, playback, aux, (appliedFilter, isPreparingInitialQueue) ->
+      // Keep the unrandomized previous session order out of Now Playing and the queue until cold-launch shuffle finishes.
+      val suppressUnrandomized = isPreparingInitialQueue && playback.currentTrackId == null
+      val effectiveTracks = if (suppressUnrandomized) emptyList() else queue.tracks
+      val effectiveFilteredTracks = if (suppressUnrandomized) emptyList() else queue.filteredTracks
+
       val unavailableIds =
-        if (aux.unavailableKeys.isEmpty()) {
+        if (aux.unavailableKeys.isEmpty() || effectiveTracks.isEmpty()) {
           emptySet()
         } else {
-          queue.tracks
+          effectiveTracks
             .filter { it.availabilityKey in aux.unavailableKeys }
             .mapTo(HashSet()) { it.id }
         }
       val allUnavailable =
-        queue.filteredTracks.isNotEmpty() &&
-          queue.filteredTracks.all { it.id in unavailableIds }
+        effectiveFilteredTracks.isNotEmpty() &&
+          effectiveFilteredTracks.all { it.id in unavailableIds }
 
       val resolvedCurrentTrack =
-        playback.currentTrackId?.let { id ->
-          queue.filteredTracks.firstOrNull { it.id == id }
-            ?: queue.tracks.firstOrNull { it.id == id }
-        } ?: queue.filteredTracks.firstOrNull()
+        if (suppressUnrandomized) {
+          null
+        } else {
+          playback.currentTrackId?.let { id ->
+            effectiveFilteredTracks.firstOrNull { it.id == id }
+              ?: effectiveTracks.firstOrNull { it.id == id }
+          } ?: effectiveFilteredTracks.firstOrNull()
+        }
 
       NtmifyUiState(
         destination = dest,
         playlists = queue.playlists,
         activePlaylist = queue.activePlaylist,
-        queueTracks = queue.tracks,
-        filteredQueueTracks = queue.filteredTracks,
+        queueTracks = effectiveTracks,
+        filteredQueueTracks = effectiveFilteredTracks,
         currentTrack = resolvedCurrentTrack,
         playback = playback.copy(waitingForSources = playback.waitingForSources || allUnavailable),
         preferences = aux.prefs,
@@ -290,7 +309,7 @@ class NtmifyViewModel(
         appliedPlaybackFilter = appliedFilter,
         scrollToTopTrigger = aux.scrollTrigger,
         isFullscreen = aux.isFullscreen,
-        isReady = true,
+        isReady = !suppressUnrandomized,
         unavailableTrackIds = unavailableIds,
         allSourcesUnavailable = allUnavailable,
         busyPlaylistActions = aux.busyPlaylistActions,
@@ -383,8 +402,21 @@ class NtmifyViewModel(
       combine(activePlaylistIdFlow, activeTracksFlow, preferencesRepository.preferences) { id, tracks, prefs ->
         Triple(id, tracks, prefs)
       }.collect { (playlistId, tracks, prefs) ->
-        if (!hasInitializedQueue && playlistId != null && tracks.isNotEmpty()) {
-          hasInitializedQueue = true
+        if (hasInitializedQueue) return@collect
+        if (playlistId == null) {
+          isPreparingInitialQueueFlow.value = false
+          return@collect
+        }
+        if (tracks.isEmpty()) {
+          val persistedCount =
+            withContext(Dispatchers.IO) { playlistRepository.getTracksOnce(playlistId).size }
+          if (persistedCount == 0) {
+            isPreparingInitialQueueFlow.value = false
+          }
+          return@collect
+        }
+        hasInitializedQueue = true
+        try {
           val app = appContext.applicationContext as? com.example.NtmifyApplication
           val alreadyLoaded =
             (app?.hasPerformedInitialRandomize == true) || queueCoordinator.getSize() > 0
@@ -410,6 +442,8 @@ class NtmifyViewModel(
           }
           scrollTriggerFlow.update { it + 1 }
           scheduleBackgroundRescan(playlistId)
+        } finally {
+          isPreparingInitialQueueFlow.value = false
         }
       }
     }
@@ -585,11 +619,8 @@ class NtmifyViewModel(
 
   fun selectPlaylist(playlistId: Long, autoPlay: Boolean = true) {
     viewModelScope.launch {
-      preferencesRepository.setActivePlaylistId(playlistId)
-      queueSearchFlow.value = ""
-      appliedFilterFlow.value = ""
       hasNotifiedAllUnavailable = false
-      // Randomize the playlist every time playback of the playlist is started
+      // Randomize before switching activePlaylistId so the old order never flashes briefly in Now Playing.
       val tracks =
         withContext(Dispatchers.IO) {
           val name = playlistRepository.getPlaylistOnce(playlistId)?.name.orEmpty()
@@ -600,7 +631,11 @@ class NtmifyViewModel(
       sourceAvailabilityMonitor.registerTracks(tracks)
       queueCoordinator.setUnavailableSourceKeys(sourceAvailabilityMonitor.unavailableKeys.value)
       hasInitializedQueue = true
+      isPreparingInitialQueueFlow.value = false
+      queueSearchFlow.value = ""
+      appliedFilterFlow.value = ""
       playbackController.loadQueue(tracks, startIndex = 0, playWhenReady = autoPlay)
+      preferencesRepository.setActivePlaylistId(playlistId)
       scrollTriggerFlow.update { it + 1 }
       destinationFlow.value = AppDestination.PLAYER
       if (autoPlay) {

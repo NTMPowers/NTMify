@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
@@ -72,10 +73,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -131,12 +136,15 @@ import com.example.ui.components.LiveLyricCaption
 import com.example.ui.components.SyncedLyricsPanel
 import com.example.ui.components.formatDuration
 import com.example.ui.components.rememberIsTelevision
+import com.example.ui.components.subtleOutlinedTextFieldColors
 import com.example.ui.components.tvFocusRing
 import kotlin.math.abs
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 @Composable
 fun PlayerAndQueuePane(
@@ -176,6 +184,7 @@ fun PlayerAndQueuePane(
   val isTv = rememberIsTelevision()
   var showLyrics by remember { mutableStateOf(false) }
   var showTrackInfo by remember { mutableStateOf(false) }
+  var focusInfoCardOnOpen by remember { mutableStateOf(false) }
   var playlistExpanded by remember { mutableStateOf(false) }
   val infoButtonFocusRequester = remember { FocusRequester() }
   val onMoveLeftFromQueue: () -> Boolean = {
@@ -183,7 +192,10 @@ fun PlayerAndQueuePane(
   }
 
   LaunchedEffect(uiState.currentTrack?.id) {
-    if (uiState.currentTrack == null) showTrackInfo = false
+    if (uiState.currentTrack == null) {
+      showTrackInfo = false
+      focusInfoCardOnOpen = false
+    }
   }
 
   LaunchedEffect(events, uiState.currentTrack?.id) {
@@ -194,7 +206,10 @@ fun PlayerAndQueuePane(
             val openingLyrics = !showLyrics
             showLyrics = openingLyrics
             if (openingLyrics && showTrackInfo) {
-              if (isTv) runCatching { infoButtonFocusRequester.requestFocus() }
+              if (focusInfoCardOnOpen && isTv) {
+                runCatching { infoButtonFocusRequester.requestFocus() }
+              }
+              focusInfoCardOnOpen = false
               showTrackInfo = false
             }
             if (playlistExpanded) {
@@ -205,9 +220,13 @@ fun PlayerAndQueuePane(
         UiEvent.RemoteMenuHold -> {
           if (uiState.currentTrack != null) {
             if (showTrackInfo) {
-              if (isTv) runCatching { infoButtonFocusRequester.requestFocus() }
+              if (focusInfoCardOnOpen && isTv) {
+                runCatching { infoButtonFocusRequester.requestFocus() }
+              }
+              focusInfoCardOnOpen = false
               showTrackInfo = false
             } else {
+              focusInfoCardOnOpen = false
               showTrackInfo = true
             }
             if (playlistExpanded) {
@@ -271,7 +290,11 @@ fun PlayerAndQueuePane(
           showLyrics = showLyrics,
           onToggleLyrics = { showLyrics = !showLyrics },
           showTrackInfo = showTrackInfo,
-          onSetShowTrackInfo = { showTrackInfo = it },
+          focusInfoCardOnOpen = focusInfoCardOnOpen,
+          onSetShowTrackInfo = { visible, focusCard ->
+            focusInfoCardOnOpen = visible && focusCard
+            showTrackInfo = visible
+          },
           onTogglePlayPause = onTogglePlayPause,
           onSkipNext = onSkipNext,
           onSkipPrevious = onSkipPrevious,
@@ -314,7 +337,10 @@ fun PlayerAndQueuePane(
             showLyrics = showLyrics,
             onToggleLyrics = { showLyrics = !showLyrics },
             showTrackInfo = showTrackInfo,
-            onSetShowTrackInfo = { showTrackInfo = it },
+            onSetShowTrackInfo = { visible, focusCard ->
+              focusInfoCardOnOpen = visible && focusCard
+              showTrackInfo = visible
+            },
             onTogglePlayPause = onTogglePlayPause,
             onSkipNext = onSkipNext,
             onSkipPrevious = onSkipPrevious,
@@ -432,7 +458,8 @@ private fun NowPlayingStage(
   showLyrics: Boolean,
   onToggleLyrics: () -> Unit,
   showTrackInfo: Boolean,
-  onSetShowTrackInfo: (Boolean) -> Unit,
+  focusInfoCardOnOpen: Boolean,
+  onSetShowTrackInfo: (Boolean, Boolean) -> Unit,
   onTogglePlayPause: () -> Unit,
   onSkipNext: () -> Unit,
   onSkipPrevious: () -> Unit,
@@ -455,11 +482,11 @@ private fun NowPlayingStage(
     if (refocusInfoButton && isTv) {
       runCatching { infoButtonFocusRequester.requestFocus() }
     }
-    onSetShowTrackInfo(false)
+    onSetShowTrackInfo(false, false)
   }
 
   BackHandler(enabled = showTrackInfo) {
-    closeTrackInfo(true)
+    closeTrackInfo(focusInfoCardOnOpen)
   }
 
   val moveRightHandler = Modifier.onPreviewKeyEvent { ev ->
@@ -514,15 +541,17 @@ private fun NowPlayingStage(
       }
 
       if (showTrackInfo && track != null) {
-        LaunchedEffect(Unit) {
-          if (isTv) runCatching { infoCardFocusRequester.requestFocus() }
+        LaunchedEffect(focusInfoCardOnOpen) {
+          if (isTv && focusInfoCardOnOpen) {
+            runCatching { infoCardFocusRequester.requestFocus() }
+          }
         }
         TrackInfoCard(
           track = track,
           audioFormat = playback.audioFormat?.takeIf { it.trackId == track.id },
           isUnavailable = track.id in uiState.unavailableTrackIds,
           focusRequester = infoCardFocusRequester,
-          onDismiss = { closeTrackInfo(true) },
+          onDismiss = { closeTrackInfo(focusInfoCardOnOpen) },
           modifier = Modifier.align(Alignment.Center).widthIn(max = 520.dp).padding(16.dp),
         )
       }
@@ -730,7 +759,7 @@ private fun NowPlayingStage(
 
         val infoButton: @Composable (Modifier) -> Unit = { extraMod ->
           IconButton(
-            onClick = { if (track != null) onSetShowTrackInfo(!showTrackInfo) },
+            onClick = { if (track != null) onSetShowTrackInfo(!showTrackInfo, true) },
             enabled = track != null,
             modifier =
               extraMod
@@ -936,7 +965,7 @@ private fun CompactNowPlayingStage(
   showLyrics: Boolean,
   onToggleLyrics: () -> Unit,
   showTrackInfo: Boolean,
-  onSetShowTrackInfo: (Boolean) -> Unit,
+  onSetShowTrackInfo: (Boolean, Boolean) -> Unit,
   onTogglePlayPause: () -> Unit,
   onSkipNext: () -> Unit,
   onSkipPrevious: () -> Unit,
@@ -954,7 +983,7 @@ private fun CompactNowPlayingStage(
     }
 
   BackHandler(enabled = showTrackInfo) {
-    onSetShowTrackInfo(false)
+    onSetShowTrackInfo(false, false)
   }
 
   Column(
@@ -1000,7 +1029,7 @@ private fun CompactNowPlayingStage(
           )
         }
         IconButton(
-          onClick = { if (track != null) onSetShowTrackInfo(!showTrackInfo) },
+          onClick = { if (track != null) onSetShowTrackInfo(!showTrackInfo, true) },
           enabled = track != null,
           modifier = Modifier.size(48.dp).tvFocusRing(CircleShape).testTag("compact_track_info_button"),
         ) {
@@ -1191,7 +1220,7 @@ private fun CompactNowPlayingStage(
           modifier =
             Modifier.fillMaxSize()
               .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.35f))
-              .clickable { onSetShowTrackInfo(false) }
+              .clickable { onSetShowTrackInfo(false, false) }
               .padding(horizontal = 4.dp, vertical = 8.dp),
           contentAlignment = Alignment.Center,
         ) {
@@ -1200,7 +1229,7 @@ private fun CompactNowPlayingStage(
             audioFormat = playback.audioFormat?.takeIf { it.trackId == track.id },
             isUnavailable = track.id in uiState.unavailableTrackIds,
             focusRequester = infoCardFocusRequester,
-            onDismiss = { onSetShowTrackInfo(false) },
+            onDismiss = { onSetShowTrackInfo(false, false) },
             modifier = Modifier.fillMaxWidth(),
           )
         }
@@ -1536,7 +1565,15 @@ private fun RandomizedQueueSection(
   val isTv = rememberIsTelevision()
   val listState = rememberLazyListState()
   val currentRowFocusRequester = remember { FocusRequester() }
+  val acceleratedFocusRequester = remember { FocusRequester() }
+  val coroutineScope = rememberCoroutineScope()
+  val bottomFadePx = with(LocalDensity.current) { 52.dp.roundToPx() }
   var playlistMenuExpanded by remember { mutableStateOf(false) }
+  var focusedQueueIndex by remember { mutableIntStateOf(-1) }
+  var holdDirection by remember { mutableIntStateOf(0) }
+  var holdStartMs by remember { mutableLongStateOf(0L) }
+  var acceleratedTargetIndex by remember { mutableIntStateOf(-1) }
+  var acceleratedScrollJob by remember { mutableStateOf<Job?>(null) }
   val currentTrackId = uiState.playback.currentTrackId
   val displayTracks = uiState.filteredQueueTracks
   val firstTrackId = displayTracks.firstOrNull()?.id
@@ -1550,6 +1587,19 @@ private fun RandomizedQueueSection(
         if (found >= 0) found else 0
       }
     }
+
+  LaunchedEffect(firstTrackId, lastTrackId, displayTracks.size) {
+    if (displayTracks.isEmpty()) {
+      acceleratedScrollJob?.cancel()
+      acceleratedScrollJob = null
+      focusedQueueIndex = -1
+      holdDirection = 0
+      holdStartMs = 0L
+      acceleratedTargetIndex = -1
+    } else if (focusedQueueIndex >= displayTracks.size) {
+      focusedQueueIndex = displayTracks.lastIndex
+    }
+  }
 
   LaunchedEffect(uiState.scrollToTopTrigger, firstTrackId) {
     if (uiState.scrollToTopTrigger > 0 && displayTracks.isNotEmpty()) {
@@ -1690,23 +1740,27 @@ private fun RandomizedQueueSection(
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
     if (uiState.queueTracks.isEmpty()) {
-      Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Column(
-          horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-          Text(
-            text = "This playlist has no tracks yet.",
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-          OutlinedButton(
-            onClick = onBrowseNasClick,
-            modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
+      if (uiState.isReady) {
+        Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
           ) {
-            Text("Browse files")
+            Text(
+              text = "This playlist has no tracks yet.",
+              style = MaterialTheme.typography.titleMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedButton(
+              onClick = onBrowseNasClick,
+              modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
+            ) {
+              Text("Browse files")
+            }
           }
         }
+      } else {
+        Spacer(modifier = Modifier.fillMaxSize())
       }
     } else {
       val queueBg = MaterialTheme.colorScheme.surfaceContainerLowest
@@ -1714,7 +1768,106 @@ private fun RandomizedQueueSection(
         LazyColumn(
           state = listState,
           contentPadding = PaddingValues(top = 6.dp, bottom = 48.dp),
-          modifier = Modifier.fillMaxSize().testTag("queue_list"),
+          modifier =
+            Modifier.fillMaxSize()
+              .onFocusChanged { focusState ->
+                if (!focusState.hasFocus && acceleratedScrollJob?.isActive != true) {
+                  holdDirection = 0
+                  holdStartMs = 0L
+                  acceleratedTargetIndex = -1
+                }
+              }
+              .onPreviewKeyEvent { ev ->
+                if (!isTv || displayTracks.isEmpty()) return@onPreviewKeyEvent false
+                val isUp = ev.key == Key.DirectionUp
+                val isDown = ev.key == Key.DirectionDown
+                if (!isUp && !isDown) return@onPreviewKeyEvent false
+
+                if (ev.type == KeyEventType.KeyUp) {
+                  holdDirection = 0
+                  holdStartMs = 0L
+                  return@onPreviewKeyEvent false
+                }
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+
+                val dir = if (isDown) 1 else -1
+                if (ev.nativeKeyEvent.repeatCount == 0) {
+                  acceleratedScrollJob?.cancel()
+                  acceleratedScrollJob = null
+                  acceleratedTargetIndex = -1
+                  holdDirection = dir
+                  holdStartMs = SystemClock.elapsedRealtime()
+                  return@onPreviewKeyEvent false
+                }
+
+                val now = SystemClock.elapsedRealtime()
+                if (holdDirection != dir || holdStartMs == 0L) {
+                  holdDirection = dir
+                  holdStartMs = now
+                }
+                val elapsedMs = now - holdStartMs
+                val step =
+                  when {
+                    elapsedMs < 350L -> 1
+                    elapsedMs < 900L -> 3
+                    elapsedMs < 1500L -> 7
+                    elapsedMs < 2200L -> 15
+                    else -> 25
+                  }
+                val baseIdx =
+                  when {
+                    acceleratedTargetIndex >= 0 -> acceleratedTargetIndex
+                    focusedQueueIndex >= 0 -> focusedQueueIndex
+                    targetFocusIndex >= 0 -> targetFocusIndex
+                    else -> 0
+                  }
+                val nextIdx = (baseIdx + dir * step).coerceIn(0, displayTracks.lastIndex)
+                if (nextIdx == baseIdx) {
+                  return@onPreviewKeyEvent true
+                }
+                acceleratedTargetIndex = nextIdx
+                focusedQueueIndex = nextIdx
+                if (acceleratedScrollJob?.isActive != true) {
+                  acceleratedScrollJob =
+                    coroutineScope.launch {
+                      while (true) {
+                        val target = acceleratedTargetIndex
+                        if (target < 0 || target !in displayTracks.indices) break
+                        val isFullyVisible =
+                          listState.layoutInfo.visibleItemsInfo.any { item ->
+                            item.index == target &&
+                              item.offset >= 0 &&
+                              item.offset + item.size <= listState.layoutInfo.viewportEndOffset - bottomFadePx
+                          }
+                        if (!isFullyVisible) {
+                          val visibleCount = listState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(4)
+                          val scrollIdx =
+                            if (dir >= 0) {
+                              (target - (visibleCount - 3).coerceAtLeast(1)).coerceAtLeast(0)
+                            } else {
+                              (target - 1).coerceAtLeast(0)
+                            }
+                          listState.scrollToItem(scrollIdx)
+                        }
+                        withFrameNanos {}
+                        if (acceleratedTargetIndex != target) continue
+                        val attached = listState.layoutInfo.visibleItemsInfo.any { it.index == target }
+                        if (!attached) {
+                          listState.scrollToItem(target)
+                          withFrameNanos {}
+                        }
+                        if (acceleratedTargetIndex == target) {
+                          runCatching { acceleratedFocusRequester.requestFocus() }
+                          acceleratedTargetIndex = -1
+                          break
+                        }
+                      }
+                      acceleratedScrollJob = null
+                    }
+                }
+                true
+              }
+              .testTag("queue_list"),
         ) {
           itemsIndexed(
             items = displayTracks,
@@ -1729,6 +1882,9 @@ private fun RandomizedQueueSection(
               isCurrent = isCurrent,
               isUnavailable = isUnavailable,
               rowFocusRequester = if (index == targetFocusIndex) currentRowFocusRequester else null,
+              secondaryFocusRequester =
+                if (index == acceleratedTargetIndex) acceleratedFocusRequester else null,
+              onRowHasFocus = { focusedQueueIndex = index },
               onMoveLeftFromQueue = onMoveLeftFromQueue,
               onPlay = { onPlayTrack(track) },
               onRemove = { onRemoveTrack(track) },
@@ -1896,6 +2052,7 @@ private fun QueueFilterField(
         }
       },
       shape = shape,
+      colors = subtleOutlinedTextFieldColors(),
       modifier =
         modifier
           .onPreviewKeyEvent { keyEvent ->
@@ -1983,6 +2140,7 @@ private fun QueueFilterField(
         }
       },
       shape = shape,
+      colors = subtleOutlinedTextFieldColors(),
       modifier =
         modifier
           .focusRequester(inputFocusRequester)
@@ -2031,11 +2189,6 @@ private fun QueueFilterField(
             .heightIn(min = 48.dp)
             .focusRequester(triggerFocusRequester)
             .onFocusChanged { isTriggerFocused = it.isFocused }
-            .border(
-              width = 1.dp,
-              color = MaterialTheme.colorScheme.outlineVariant,
-              shape = shape,
-            )
             .tvFocusRing(shape)
             .onPreviewKeyEvent { keyEvent ->
               if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
@@ -2066,9 +2219,7 @@ private fun QueueFilterField(
           Icon(
             imageVector = Icons.Rounded.Search,
             contentDescription = "Filter tracks",
-            tint =
-              if (isTriggerFocused) MaterialTheme.colorScheme.primary
-              else MaterialTheme.colorScheme.onSurfaceVariant,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
           )
           Text(
             text = query.ifEmpty { "Filter tracks" },
@@ -2115,6 +2266,8 @@ private fun QueueTrackRow(
   isCurrent: Boolean,
   isUnavailable: Boolean,
   rowFocusRequester: FocusRequester? = null,
+  secondaryFocusRequester: FocusRequester? = null,
+  onRowHasFocus: () -> Unit = {},
   onMoveLeftFromQueue: () -> Boolean = { false },
   onPlay: () -> Unit,
   onRemove: () -> Unit,
@@ -2130,7 +2283,14 @@ private fun QueueTrackRow(
       Modifier.fillMaxWidth()
         .padding(horizontal = 8.dp, vertical = 2.dp)
         .then(if (rowFocusRequester != null) Modifier.focusRequester(rowFocusRequester) else Modifier)
-        .onFocusChanged { isRowFocused = it.isFocused }
+        .then(
+          if (secondaryFocusRequester != null) Modifier.focusRequester(secondaryFocusRequester)
+          else Modifier
+        )
+        .onFocusChanged {
+          isRowFocused = it.isFocused
+          if (it.hasFocus) onRowHasFocus()
+        }
         .onPreviewKeyEvent { ev ->
           if (isTv && isRowFocused && ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionLeft) {
             onMoveLeftFromQueue()
@@ -2146,7 +2306,7 @@ private fun QueueTrackRow(
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(8.dp),
   ) {
-    Box(modifier = Modifier.width(26.dp), contentAlignment = Alignment.Center) {
+    Box(modifier = Modifier.widthIn(min = 34.dp), contentAlignment = Alignment.Center) {
       if (isCurrent && !isUnavailable) {
         Icon(
           painter = painterResource(R.drawable.ic_graphic_eq),
@@ -2159,6 +2319,8 @@ private fun QueueTrackRow(
           text = index.toString(),
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          softWrap = false,
         )
       }
     }

@@ -93,6 +93,7 @@ import com.example.smb.SmbDirectoryItem
 import com.example.source.StorageVolumeInfo
 import com.example.ui.NasBrowserState
 import com.example.ui.components.rememberIsTelevision
+import com.example.ui.components.subtleOutlinedTextFieldColors
 import com.example.ui.components.tvFocusRing
 
 private suspend fun requestFocusAcrossFrames(
@@ -1884,6 +1885,7 @@ private fun ManualHostDialog(
           onValueChange = { host = it },
           singleLine = true,
           label = { Text("IP address or hostname") },
+          colors = subtleOutlinedTextFieldColors(),
           modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
@@ -1891,6 +1893,7 @@ private fun ManualHostDialog(
           onValueChange = { portText = it.filter { ch -> ch.isDigit() } },
           singleLine = true,
           label = { Text("Port") },
+          colors = subtleOutlinedTextFieldColors(),
           modifier = Modifier.fillMaxWidth(),
         )
         Row(
@@ -1912,6 +1915,7 @@ private fun ManualHostDialog(
             onValueChange = { username = it },
             singleLine = true,
             label = { Text("Username") },
+            colors = subtleOutlinedTextFieldColors(),
             modifier = Modifier.fillMaxWidth(),
           )
           OutlinedTextField(
@@ -1920,6 +1924,7 @@ private fun ManualHostDialog(
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             label = { Text("Password") },
+            colors = subtleOutlinedTextFieldColors(),
             modifier = Modifier.fillMaxWidth(),
           )
         }

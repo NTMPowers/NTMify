@@ -72,6 +72,7 @@ import com.example.R
 import com.example.data.PlaylistSummary
 import com.example.ui.UiEvent
 import com.example.ui.components.rememberIsTelevision
+import com.example.ui.components.subtleOutlinedTextFieldColors
 import com.example.ui.components.tvFocusRing
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -858,6 +859,7 @@ fun PlaylistNameDialog(
         onValueChange = { text = it },
         singleLine = true,
         label = { Text("Playlist name") },
+        colors = subtleOutlinedTextFieldColors(),
         modifier = Modifier.fillMaxWidth().testTag("playlist_name_input"),
       )
     },

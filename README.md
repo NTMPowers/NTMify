@@ -2,7 +2,7 @@
 
 Minimalist Kotlin + Jetpack Compose (Material 3) music player built for **Phones**, **Samsung DeX / Tablets**, **Google TV / Fire TV**, and **Android Auto**.
 
-Current build: **`v1.32`** — [`apk/ntmify_v1.32.apk`](apk/ntmify_v1.32.apk)
+Current build: **`v1.34`** — [`apk/ntmify_v1.34.apk`](apk/ntmify_v1.34.apk)
 
 ## Screenshots
 
