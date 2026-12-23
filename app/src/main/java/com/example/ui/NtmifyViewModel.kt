@@ -127,6 +127,8 @@ sealed interface UiEvent {
   data class TrackRemoved(val track: TrackEntity) : UiEvent
   data class Message(val text: String) : UiEvent
   data class OsdNotice(val text: String) : UiEvent
+  data object RemoteMenuTap : UiEvent
+  data object RemoteMenuHold : UiEvent
 }
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
@@ -476,6 +478,17 @@ class NtmifyViewModel(
           }
         }
       }
+  }
+
+  val currentDestination: AppDestination
+    get() = destinationFlow.value
+
+  fun onRemoteMenuTap() {
+    _events.tryEmit(UiEvent.RemoteMenuTap)
+  }
+
+  fun onRemoteMenuHold() {
+    _events.tryEmit(UiEvent.RemoteMenuHold)
   }
 
   fun setDestination(dest: AppDestination) {

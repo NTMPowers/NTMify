@@ -87,6 +87,8 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -122,6 +124,7 @@ import com.example.playback.AudioFormatInfo
 import com.example.playback.PlaybackProgress
 import com.example.playback.formatAudioCodec
 import com.example.ui.NtmifyUiState
+import com.example.ui.UiEvent
 import com.example.ui.components.AlbumArtwork
 import com.example.ui.components.FittedHeroArtwork
 import com.example.ui.components.LiveLyricCaption
@@ -130,6 +133,8 @@ import com.example.ui.components.formatDuration
 import com.example.ui.components.rememberIsTelevision
 import com.example.ui.components.tvFocusRing
 import kotlin.math.abs
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 
@@ -138,6 +143,7 @@ fun PlayerAndQueuePane(
   uiState: NtmifyUiState,
   progressFlow: StateFlow<PlaybackProgress>,
   lyricsFlow: StateFlow<ParsedLyrics>,
+  events: SharedFlow<UiEvent> = remember { MutableSharedFlow() },
   onSelectPlaylist: (Long) -> Unit,
   onPlayTrack: (TrackEntity) -> Unit,
   onTogglePlayPause: () -> Unit,
@@ -155,9 +161,11 @@ fun PlayerAndQueuePane(
   onBrowseNasClick: () -> Unit,
   filterFocusRequester: FocusRequester? = null,
   playPauseFocusRequester: FocusRequester? = null,
+  repeatFocusRequester: FocusRequester? = null,
   focusNowPlayingTrigger: Int = 0,
   focusPlayPauseTrigger: Int = 0,
   onRequestFocusNowPlaying: () -> Unit = {},
+  onMoveLeftToRail: () -> Boolean = { false },
   modifier: Modifier = Modifier,
 ) {
   if (uiState.playlists.isEmpty()) {
@@ -166,12 +174,45 @@ fun PlayerAndQueuePane(
   }
 
   var showLyrics by remember { mutableStateOf(false) }
+  var showTrackInfo by remember { mutableStateOf(false) }
   var playlistExpanded by remember { mutableStateOf(false) }
 
-  BackHandler(enabled = showLyrics) {
+  LaunchedEffect(uiState.currentTrack?.id) {
+    if (uiState.currentTrack == null) showTrackInfo = false
+  }
+
+  LaunchedEffect(events, uiState.currentTrack?.id) {
+    events.collect { event ->
+      when (event) {
+        UiEvent.RemoteMenuTap -> {
+          if (uiState.currentTrack != null) {
+            val openingLyrics = !showLyrics
+            showLyrics = openingLyrics
+            if (openingLyrics) {
+              showTrackInfo = false
+            }
+            if (playlistExpanded) {
+              playlistExpanded = false
+            }
+          }
+        }
+        UiEvent.RemoteMenuHold -> {
+          if (uiState.currentTrack != null) {
+            showTrackInfo = !showTrackInfo
+            if (playlistExpanded) {
+              playlistExpanded = false
+            }
+          }
+        }
+        else -> Unit
+      }
+    }
+  }
+
+  BackHandler(enabled = showLyrics && !showTrackInfo) {
     showLyrics = false
   }
-  BackHandler(enabled = playlistExpanded && !showLyrics) {
+  BackHandler(enabled = playlistExpanded && !showLyrics && !showTrackInfo) {
     playlistExpanded = false
   }
 
@@ -207,6 +248,11 @@ fun PlayerAndQueuePane(
     }
   }
 
+  val infoButtonFocusRequester = remember { FocusRequester() }
+  val onMoveLeftFromQueue: () -> Boolean = {
+    runCatching { infoButtonFocusRequester.requestFocus() }.isSuccess
+  }
+
   BoxWithConstraints(modifier = modifier.fillMaxSize()) {
     val isWideSplit = maxWidth >= 680.dp
     if (isWideSplit) {
@@ -218,6 +264,8 @@ fun PlayerAndQueuePane(
           lyricsFlow = lyricsFlow,
           showLyrics = showLyrics,
           onToggleLyrics = { showLyrics = !showLyrics },
+          showTrackInfo = showTrackInfo,
+          onSetShowTrackInfo = { showTrackInfo = it },
           onTogglePlayPause = onTogglePlayPause,
           onSkipNext = onSkipNext,
           onSkipPrevious = onSkipPrevious,
@@ -225,6 +273,9 @@ fun PlayerAndQueuePane(
           onCycleRepeat = onCycleRepeat,
           onRemoveCurrentTrack = onRemoveCurrentTrack,
           playPauseFocusRequester = playPauseFocusRequester,
+          repeatFocusRequester = repeatFocusRequester,
+          infoButtonFocusRequester = infoButtonFocusRequester,
+          onMoveLeftToRail = onMoveLeftToRail,
           onMoveRightToNowPlaying = onRequestFocusNowPlaying,
           modifier = Modifier.weight(0.67f).fillMaxHeight(),
         )
@@ -243,6 +294,7 @@ fun PlayerAndQueuePane(
           filterFocusRequester = filterFocusRequester,
           focusNowPlayingTrigger = focusNowPlayingTrigger,
           onRequestFocusNowPlaying = onRequestFocusNowPlaying,
+          onMoveLeftFromQueue = onMoveLeftFromQueue,
           modifier = Modifier.weight(0.33f).fillMaxHeight(),
         )
       }
@@ -255,6 +307,8 @@ fun PlayerAndQueuePane(
             lyricsFlow = lyricsFlow,
             showLyrics = showLyrics,
             onToggleLyrics = { showLyrics = !showLyrics },
+            showTrackInfo = showTrackInfo,
+            onSetShowTrackInfo = { showTrackInfo = it },
             onTogglePlayPause = onTogglePlayPause,
             onSkipNext = onSkipNext,
             onSkipPrevious = onSkipPrevious,
@@ -371,6 +425,8 @@ private fun NowPlayingStage(
   lyricsFlow: StateFlow<ParsedLyrics>,
   showLyrics: Boolean,
   onToggleLyrics: () -> Unit,
+  showTrackInfo: Boolean,
+  onSetShowTrackInfo: (Boolean) -> Unit,
   onTogglePlayPause: () -> Unit,
   onSkipNext: () -> Unit,
   onSkipPrevious: () -> Unit,
@@ -378,25 +434,35 @@ private fun NowPlayingStage(
   onCycleRepeat: () -> Unit,
   onRemoveCurrentTrack: () -> Unit,
   playPauseFocusRequester: FocusRequester? = null,
+  repeatFocusRequester: FocusRequester? = null,
+  infoButtonFocusRequester: FocusRequester = remember { FocusRequester() },
+  onMoveLeftToRail: () -> Boolean = { false },
   onMoveRightToNowPlaying: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val isTv = rememberIsTelevision()
   val track = uiState.currentTrack
   val playback = uiState.playback
-  var showTrackInfo by remember { mutableStateOf(false) }
   val infoCardFocusRequester = remember { FocusRequester() }
-  val infoButtonFocusRequester = remember { FocusRequester() }
 
   val closeTrackInfo: (Boolean) -> Unit = { refocusInfoButton ->
-    showTrackInfo = false
+    onSetShowTrackInfo(false)
     if (refocusInfoButton && isTv) {
       runCatching { infoButtonFocusRequester.requestFocus() }
     }
   }
 
-  LaunchedEffect(track?.id) {
-    if (track == null) showTrackInfo = false
+  var wasShowingTrackInfo by remember { mutableStateOf(false) }
+  LaunchedEffect(showTrackInfo) {
+    if (showTrackInfo) {
+      wasShowingTrackInfo = true
+    } else if (wasShowingTrackInfo) {
+      wasShowingTrackInfo = false
+      if (isTv) {
+        kotlinx.coroutines.delay(16L)
+        runCatching { infoButtonFocusRequester.requestFocus() }
+      }
+    }
   }
 
   BackHandler(enabled = showTrackInfo) {
@@ -407,6 +473,11 @@ private fun NowPlayingStage(
     if (isTv && ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionRight) {
       onMoveRightToNowPlaying()
       true
+    } else false
+  }
+  val moveLeftToRailHandler = Modifier.onPreviewKeyEvent { ev ->
+    if (isTv && ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionLeft) {
+      onMoveLeftToRail()
     } else false
   }
 
@@ -432,7 +503,11 @@ private fun NowPlayingStage(
               lyricsFlow = lyricsFlow,
               progressFlow = progressFlow,
               onSeekTo = onSeekTo,
-              modifier = Modifier.fillMaxSize().widthIn(max = 720.dp).then(moveRightHandler),
+              modifier =
+                Modifier.fillMaxSize()
+                  .widthIn(max = 720.dp)
+                  .then(moveLeftToRailHandler)
+                  .then(moveRightHandler),
             )
           } else {
             FittedHeroArtwork(
@@ -465,6 +540,7 @@ private fun NowPlayingStage(
       horizontalAlignment = Alignment.CenterHorizontally,
       modifier =
         Modifier.fillMaxWidth()
+          .then(moveLeftToRailHandler)
           .then(moveRightHandler)
           .clip(RoundedCornerShape(10.dp))
           .tvFocusRing(RoundedCornerShape(10.dp))
@@ -553,7 +629,15 @@ private fun NowPlayingStage(
         val repeatButton: @Composable () -> Unit = {
           IconButton(
             onClick = onCycleRepeat,
-            modifier = Modifier.size(54.dp).tvFocusRing(CircleShape).testTag("repeat_mode_button"),
+            modifier =
+              Modifier.size(54.dp)
+                .then(
+                  if (repeatFocusRequester != null) Modifier.focusRequester(repeatFocusRequester)
+                  else Modifier
+                )
+                .then(moveLeftToRailHandler)
+                .tvFocusRing(CircleShape)
+                .testTag("repeat_mode_button"),
           ) {
             val repeatMode = uiState.preferences.repeatMode
             Icon(
@@ -600,7 +684,7 @@ private fun NowPlayingStage(
                   if (playPauseFocusRequester != null) Modifier.focusRequester(playPauseFocusRequester)
                   else Modifier
                 )
-                .tvFocusRing(CircleShape, strokeWidth = 1.5.dp)
+                .tvFocusRing(CircleShape, strokeWidth = 1.5.dp, highContrast = true)
                 .testTag("play_pause_button"),
           ) {
             if (playback.showPauseControl) {
@@ -653,7 +737,7 @@ private fun NowPlayingStage(
 
         val infoButton: @Composable (Modifier) -> Unit = { extraMod ->
           IconButton(
-            onClick = { if (track != null) showTrackInfo = !showTrackInfo },
+            onClick = { if (track != null) onSetShowTrackInfo(!showTrackInfo) },
             enabled = track != null,
             modifier =
               extraMod
@@ -858,6 +942,8 @@ private fun CompactNowPlayingStage(
   lyricsFlow: StateFlow<ParsedLyrics>,
   showLyrics: Boolean,
   onToggleLyrics: () -> Unit,
+  showTrackInfo: Boolean,
+  onSetShowTrackInfo: (Boolean) -> Unit,
   onTogglePlayPause: () -> Unit,
   onSkipNext: () -> Unit,
   onSkipPrevious: () -> Unit,
@@ -868,19 +954,14 @@ private fun CompactNowPlayingStage(
 ) {
   val track = uiState.currentTrack
   val playback = uiState.playback
-  var showTrackInfo by remember { mutableStateOf(false) }
   val infoCardFocusRequester = remember { FocusRequester() }
   val currentIdx =
     remember(track?.id, uiState.filteredQueueTracks) {
       if (track == null) -1 else uiState.filteredQueueTracks.indexOfFirst { it.id == track.id }
     }
 
-  LaunchedEffect(track?.id) {
-    if (track == null) showTrackInfo = false
-  }
-
   BackHandler(enabled = showTrackInfo) {
-    showTrackInfo = false
+    onSetShowTrackInfo(false)
   }
 
   Column(
@@ -926,7 +1007,7 @@ private fun CompactNowPlayingStage(
           )
         }
         IconButton(
-          onClick = { if (track != null) showTrackInfo = !showTrackInfo },
+          onClick = { if (track != null) onSetShowTrackInfo(!showTrackInfo) },
           enabled = track != null,
           modifier = Modifier.size(48.dp).tvFocusRing(CircleShape).testTag("compact_track_info_button"),
         ) {
@@ -1117,7 +1198,7 @@ private fun CompactNowPlayingStage(
           modifier =
             Modifier.fillMaxSize()
               .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.35f))
-              .clickable { showTrackInfo = false }
+              .clickable { onSetShowTrackInfo(false) }
               .padding(horizontal = 4.dp, vertical = 8.dp),
           contentAlignment = Alignment.Center,
         ) {
@@ -1126,7 +1207,7 @@ private fun CompactNowPlayingStage(
             audioFormat = playback.audioFormat?.takeIf { it.trackId == track.id },
             isUnavailable = track.id in uiState.unavailableTrackIds,
             focusRequester = infoCardFocusRequester,
-            onDismiss = { showTrackInfo = false },
+            onDismiss = { onSetShowTrackInfo(false) },
             modifier = Modifier.fillMaxWidth(),
           )
         }
@@ -1329,10 +1410,7 @@ private fun PlaybackScrubber(
         Modifier.fillMaxWidth()
           .height(38.dp)
           .clip(RoundedCornerShape(10.dp))
-          .then(
-            if (isFocused) Modifier.border(2.dp, focusOutlineColor, RoundedCornerShape(10.dp))
-            else Modifier
-          )
+          .tvFocusRing(RoundedCornerShape(10.dp))
           .onFocusChanged { isFocused = it.isFocused }
           .onPreviewKeyEvent { keyEvent ->
             if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
@@ -1458,9 +1536,11 @@ private fun RandomizedQueueSection(
   filterFocusRequester: FocusRequester? = null,
   focusNowPlayingTrigger: Int = 0,
   onRequestFocusNowPlaying: () -> Unit = {},
+  onMoveLeftFromQueue: () -> Boolean = { false },
   onCollapseClick: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
+  val isTv = rememberIsTelevision()
   val listState = rememberLazyListState()
   val currentRowFocusRequester = remember { FocusRequester() }
   var playlistMenuExpanded by remember { mutableStateOf(false) }
@@ -1542,6 +1622,7 @@ private fun RandomizedQueueSection(
           isPlaybackFiltered = uiState.appliedPlaybackFilter.isNotBlank(),
           hasPendingFilter = uiState.hasUnappliedFilter,
           onClick = { playlistMenuExpanded = true },
+          onMoveLeftFromQueue = onMoveLeftFromQueue,
         )
         DropdownMenu(
           expanded = playlistMenuExpanded,
@@ -1605,6 +1686,7 @@ private fun RandomizedQueueSection(
         externalTriggerFocusRequester = filterFocusRequester,
         onMoveDownToNowPlaying =
           if (displayTracks.isNotEmpty()) onRequestFocusNowPlaying else null,
+        onMoveLeftFromQueue = onMoveLeftFromQueue,
         modifier =
           Modifier.fillMaxWidth()
             .padding(horizontal = 12.dp)
@@ -1634,28 +1716,46 @@ private fun RandomizedQueueSection(
         }
       }
     } else {
-      LazyColumn(
-        state = listState,
-        contentPadding = PaddingValues(vertical = 6.dp),
-        modifier = Modifier.fillMaxSize().testTag("queue_list"),
-      ) {
-        itemsIndexed(
-          items = displayTracks,
-          key = { _, item -> item.id },
-          contentType = { _, _ -> "track" },
-        ) { index, track ->
-          val isCurrent = currentTrackId == track.id
-          val isUnavailable = track.id in uiState.unavailableTrackIds
-          QueueTrackRow(
-            index = index + 1,
-            track = track,
-            isCurrent = isCurrent,
-            isUnavailable = isUnavailable,
-            rowFocusRequester = if (index == targetFocusIndex) currentRowFocusRequester else null,
-            onPlay = { onPlayTrack(track) },
-            onRemove = { onRemoveTrack(track) },
-          )
+      val queueBg = MaterialTheme.colorScheme.surfaceContainerLowest
+      Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        LazyColumn(
+          state = listState,
+          contentPadding = PaddingValues(top = 6.dp, bottom = 48.dp),
+          modifier = Modifier.fillMaxSize().testTag("queue_list"),
+        ) {
+          itemsIndexed(
+            items = displayTracks,
+            key = { _, item -> item.id },
+            contentType = { _, _ -> "track" },
+          ) { index, track ->
+            val isCurrent = currentTrackId == track.id
+            val isUnavailable = track.id in uiState.unavailableTrackIds
+            QueueTrackRow(
+              index = index + 1,
+              track = track,
+              isCurrent = isCurrent,
+              isUnavailable = isUnavailable,
+              rowFocusRequester = if (index == targetFocusIndex) currentRowFocusRequester else null,
+              onMoveLeftFromQueue = onMoveLeftFromQueue,
+              onPlay = { onPlayTrack(track) },
+              onRemove = { onRemoveTrack(track) },
+            )
+          }
         }
+        // Soft fade into background so scrolled text never gets sliced in half at the screen edge.
+        Box(
+          modifier =
+            Modifier.align(Alignment.BottomCenter)
+              .fillMaxWidth()
+              .height(52.dp)
+              .background(
+                Brush.verticalGradient(
+                  0f to Color.Transparent,
+                  0.72f to queueBg,
+                  1f to queueBg,
+                )
+              )
+        )
       }
     }
   }
@@ -1669,7 +1769,9 @@ private fun PlaylistSelectorChip(
   isPlaybackFiltered: Boolean,
   hasPendingFilter: Boolean,
   onClick: () -> Unit,
+  onMoveLeftFromQueue: () -> Boolean = { false },
 ) {
+  val isTv = rememberIsTelevision()
   Surface(
     onClick = onClick,
     shape = RoundedCornerShape(12.dp),
@@ -1677,6 +1779,11 @@ private fun PlaylistSelectorChip(
     modifier =
       Modifier.fillMaxWidth()
         .heightIn(min = 48.dp)
+        .onPreviewKeyEvent { ev ->
+          if (isTv && ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionLeft) {
+            onMoveLeftFromQueue()
+          } else false
+        }
         .tvFocusRing(RoundedCornerShape(12.dp))
         .testTag("playlist_selector_button"),
   ) {
@@ -1730,6 +1837,7 @@ private fun QueueFilterField(
   onClearFilter: () -> Unit,
   externalTriggerFocusRequester: FocusRequester? = null,
   onMoveDownToNowPlaying: (() -> Unit)? = null,
+  onMoveLeftFromQueue: () -> Boolean = { false },
   modifier: Modifier = Modifier,
 ) {
   val isTv = rememberIsTelevision()
@@ -1931,12 +2039,11 @@ private fun QueueFilterField(
             .focusRequester(triggerFocusRequester)
             .onFocusChanged { isTriggerFocused = it.isFocused }
             .border(
-              width = if (isTriggerFocused) 1.5.dp else 1.dp,
-              color =
-                if (isTriggerFocused) MaterialTheme.colorScheme.primary
-                else MaterialTheme.colorScheme.outlineVariant,
+              width = 1.dp,
+              color = MaterialTheme.colorScheme.outlineVariant,
               shape = shape,
             )
+            .tvFocusRing(shape)
             .onPreviewKeyEvent { keyEvent ->
               if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
               when (keyEvent.key) {
@@ -1944,6 +2051,7 @@ private fun QueueFilterField(
                   isEditing = true
                   true
                 }
+                Key.DirectionLeft -> onMoveLeftFromQueue()
                 Key.DirectionDown -> {
                   if (onMoveDownToNowPlaying != null) {
                     onMoveDownToNowPlaying()
@@ -2014,9 +2122,12 @@ private fun QueueTrackRow(
   isCurrent: Boolean,
   isUnavailable: Boolean,
   rowFocusRequester: FocusRequester? = null,
+  onMoveLeftFromQueue: () -> Boolean = { false },
   onPlay: () -> Unit,
   onRemove: () -> Unit,
 ) {
+  val isTv = rememberIsTelevision()
+  var isRowFocused by remember { mutableStateOf(false) }
   val bgColor =
     if (isCurrent && !isUnavailable) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
     else MaterialTheme.colorScheme.surfaceContainerLowest
@@ -2026,6 +2137,12 @@ private fun QueueTrackRow(
       Modifier.fillMaxWidth()
         .padding(horizontal = 8.dp, vertical = 2.dp)
         .then(if (rowFocusRequester != null) Modifier.focusRequester(rowFocusRequester) else Modifier)
+        .onFocusChanged { isRowFocused = it.isFocused }
+        .onPreviewKeyEvent { ev ->
+          if (isTv && isRowFocused && ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionLeft) {
+            onMoveLeftFromQueue()
+          } else false
+        }
         .clip(RoundedCornerShape(10.dp))
         .background(bgColor)
         .tvFocusRing(RoundedCornerShape(10.dp))

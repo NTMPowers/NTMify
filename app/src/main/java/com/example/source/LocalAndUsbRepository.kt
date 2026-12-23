@@ -32,8 +32,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.CRC32
 import kotlinx.coroutines.CancellationException
@@ -71,7 +72,13 @@ class LocalAndUsbRepository(private val context: Context) {
     File(context.filesDir, "lyrics").apply { mkdirs() }
   }
 
-  private val coverHashCache = ConcurrentHashMap<String, String>()
+  private val coverHashCache: MutableMap<String, String> =
+    Collections.synchronizedMap(
+      object : LinkedHashMap<String, String>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+          size > 2_000
+      }
+    )
 
   /**
    * Lists internal storage and attached removable/USB storage volumes, combining

@@ -98,6 +98,8 @@ class NtmifyAutoLibraryCallback(
   private val onPrepareAutoPlayback: () -> Unit,
 ) : MediaLibrarySession.Callback {
 
+  private val mainHandler = Handler(Looper.getMainLooper())
+
   private fun defaultListParams(): LibraryParams {
     val extras =
       Bundle().apply {
@@ -452,9 +454,7 @@ class NtmifyAutoLibraryCallback(
           onPrepareAutoPlayback()
           val window = app.queueCoordinator.buildRollingWindow()
           windowItems =
-            window.items.map {
-              it.toLightweightMediaItem(app.queueCoordinator::resolveUri, playlistName)
-            }
+            window.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) }
           targetOffset = window.currentOffset
         }
 
@@ -480,9 +480,7 @@ class NtmifyAutoLibraryCallback(
           onPrepareAutoPlayback()
           val window = app.queueCoordinator.buildRollingWindow()
           windowItems =
-            window.items.map {
-              it.toLightweightMediaItem(app.queueCoordinator::resolveUri, playlistName)
-            }
+            window.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) }
           targetOffset = window.currentOffset
         }
 
@@ -492,13 +490,10 @@ class NtmifyAutoLibraryCallback(
           if (queueIdx >= 0) {
             app.queueCoordinator.setCurrentIndex(queueIdx)
           }
-          val playlistName = app.queueCoordinator.getPlaylistName()
           onPrepareAutoPlayback()
           val window = app.queueCoordinator.buildRollingWindow()
           windowItems =
-            window.items.map {
-              it.toLightweightMediaItem(app.queueCoordinator::resolveUri, playlistName)
-            }
+            window.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) }
           targetOffset = window.currentOffset
         }
 
@@ -519,13 +514,12 @@ class NtmifyAutoLibraryCallback(
     controller: MediaSession.ControllerInfo,
     mediaItems: List<MediaItem>,
   ): ListenableFuture<List<MediaItem>> {
-    val playlistName = app.queueCoordinator.getPlaylistName()
     val resolved =
       mediaItems.map { item ->
         val trackRef = AutoLibraryIds.parseTrackNode(item.mediaId)
         val trackId = trackRef?.second ?: item.mediaId.toLongOrNull()
         val track = app.queueCoordinator.getTrackById(trackId)
-        track?.toLightweightMediaItem(app.queueCoordinator::resolveUri, playlistName) ?: item
+        track?.toLightweightMediaItem(app.queueCoordinator::resolveUri) ?: item
       }
     return Futures.immediateFuture(resolved)
   }
@@ -538,12 +532,9 @@ class NtmifyAutoLibraryCallback(
     scope.launch(Dispatchers.IO) {
       val currentWindow = app.queueCoordinator.buildRollingWindow()
       if (currentWindow.items.isNotEmpty()) {
-        val currentName = app.queueCoordinator.getPlaylistName()
         future.set(
           MediaSession.MediaItemsWithStartPosition(
-            currentWindow.items.map {
-              it.toLightweightMediaItem(app.queueCoordinator::resolveUri, currentName)
-            },
+            currentWindow.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) },
             currentWindow.currentOffset,
             0L,
           )
@@ -572,9 +563,7 @@ class NtmifyAutoLibraryCallback(
       val window = app.queueCoordinator.buildRollingWindow()
       future.set(
         MediaSession.MediaItemsWithStartPosition(
-          window.items.map {
-            it.toLightweightMediaItem(app.queueCoordinator::resolveUri, targetPlaylist.name)
-          },
+          window.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) },
           window.currentOffset,
           0L,
         )
@@ -586,7 +575,7 @@ class NtmifyAutoLibraryCallback(
 
   private fun notifyQueueChildrenChanged(mediaSession: MediaSession) {
     if (mediaSession !is MediaLibrarySession) return
-    Handler(Looper.getMainLooper()).post {
+    mainHandler.post {
       try {
         val count =
           app.queueCoordinator.getQueueFromCurrent().size.coerceAtMost(AutoLibraryIds.MAX_QUEUE_CHILDREN)

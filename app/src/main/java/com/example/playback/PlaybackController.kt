@@ -139,6 +139,7 @@ class PlaybackController(
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private var controllerFuture: ListenableFuture<MediaController>? = null
   private var controller: MediaController? = null
+  private var playerListener: Player.Listener? = null
   private var positionJob: Job? = null
 
   private val _state = MutableStateFlow(PlaybackState())
@@ -170,8 +171,16 @@ class PlaybackController(
     controllerFuture = future
     future.addListener(
       {
+        if (controllerFuture !== future) {
+          MediaController.releaseFuture(future)
+          return@addListener
+        }
         try {
           val mc = future.get()
+          if (controllerFuture !== future) {
+            mc.release()
+            return@addListener
+          }
           controller = mc
           attachListener(mc)
           syncStateFromPlayer(mc)
@@ -179,7 +188,7 @@ class PlaybackController(
           pendingActions.clear()
           queued.forEach { it.invoke(mc) }
         } catch (e: Exception) {
-          controllerFuture = null
+          if (controllerFuture === future) controllerFuture = null
           _state.update { it.copy(errorMessage = e.message) }
         }
       },
@@ -209,7 +218,8 @@ class PlaybackController(
   }
 
   private fun attachListener(mc: MediaController) {
-    mc.addListener(
+    playerListener?.let { old -> runCatching { mc.removeListener(old) } }
+    val listener =
       object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
           _state.update { it.copy(isPlaying = isPlaying, playWhenReady = mc.playWhenReady) }
@@ -258,7 +268,8 @@ class PlaybackController(
           _state.update { it.copy(isBuffering = false) }
         }
       }
-    )
+    playerListener = listener
+    mc.addListener(listener)
     if (mc.isPlaying) startPositionPolling(mc)
   }
 
@@ -543,8 +554,15 @@ class PlaybackController(
 
   fun release() {
     stopPositionPolling()
-    controllerFuture?.let { MediaController.releaseFuture(it) }
-    controllerFuture = null
+    pendingActions.clear()
+    val mc = controller
+    playerListener?.let { listener ->
+      runCatching { mc?.removeListener(listener) }
+    }
+    playerListener = null
     controller = null
+    val future = controllerFuture
+    controllerFuture = null
+    future?.let { MediaController.releaseFuture(it) }
   }
 }

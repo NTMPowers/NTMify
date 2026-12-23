@@ -2,7 +2,7 @@
 
 Minimalist Kotlin + Jetpack Compose (Material 3) music player built for **Phones**, **Samsung DeX / Tablets**, **Google TV / Fire TV**, and **Android Auto**.
 
-Current build: **`v1.27`** — [`apk/ntmify_v1.27.apk`](apk/ntmify_v1.27.apk)
+Current build: **`v1.31`** — [`apk/ntmify_v1.31.apk`](apk/ntmify_v1.31.apk)
 
 ## Screenshots
 
@@ -32,7 +32,7 @@ Current build: **`v1.27`** — [`apk/ntmify_v1.27.apk`](apk/ntmify_v1.27.apk)
 - **Phone (Portrait):** Large artwork-focused player with centered transport controls, top-row Remove & Info icons, collapsible playlist drawer, fullscreen mode, and a compact SMB folder browser.
 - **Samsung DeX / Tablet (Landscape):** Left navigation rail with split artwork, live lyrics, and live queue panel.
 - **Google TV / Fire TV:** Full D-pad focus navigation across rail, playlists, player controls, and folder browsing, plus a TV banner and double-back exit confirmation.
-- **Android Auto:** Simplified 3-button transport bar (**Switch playlist**, **Play/Pause**, **Remove from playlist**) aligned with the Coolwalk small card and full player; steering-wheel media keys skip Next/Previous. Displays the active playlist name alongside track metadata, with one-tap playable **Playlists** and a live **Now playing** queue.
+- **Android Auto:** Simplified 3-button transport bar (**Switch playlist**, **Play/Pause**, **Remove from playlist**) aligned with the Coolwalk small card and full player; steering-wheel media keys skip Next/Previous. Briefly shows the new playlist name in place of the song title when switching playlists, with one-tap playable **Playlists** and a live **Now playing** queue.
 
 ## Build & APKs
 

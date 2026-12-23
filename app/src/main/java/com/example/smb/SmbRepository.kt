@@ -30,6 +30,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.EnumSet
+import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -140,7 +141,13 @@ class SmbRepository(private val context: Context) {
 
   private val credentialsByHost = ConcurrentHashMap<String, SmbCredentials>()
   private val fallbackByHost = ConcurrentHashMap<String, String>()
-  private val coverHashCache = ConcurrentHashMap<String, String>()
+  private val coverHashCache: MutableMap<String, String> =
+    Collections.synchronizedMap(
+      object : LinkedHashMap<String, String>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+          size > 2_000
+      }
+    )
   private val sharePoolLock = Any()
   private val sharePool = HashMap<ShareKey, PooledShare>()
 
@@ -256,19 +263,17 @@ class SmbRepository(private val context: Context) {
 
   fun invalidateShare(host: String, port: Int = 445, shareName: String) {
     val key = ShareKey(host, port, shareName)
-    synchronized(sharePoolLock) {
-      sharePool.remove(key)?.closeQuietly()
-    }
+    val removed = synchronized(sharePoolLock) { sharePool.remove(key) }
+    removed?.closeQuietly()
   }
 
   fun invalidateHost(host: String) {
-    synchronized(sharePoolLock) {
-      val toClose = sharePool.entries.filter { it.key.host == host }
-      toClose.forEach { entry ->
-        entry.value.closeQuietly()
-        sharePool.remove(entry.key)
+    val removed =
+      synchronized(sharePoolLock) {
+        val toClose = sharePool.entries.filter { it.key.host == host }
+        toClose.mapNotNull { entry -> sharePool.remove(entry.key) }
       }
-    }
+    removed.forEach { it.closeQuietly() }
   }
 
   fun authenticate(connection: Connection, host: String): Session {

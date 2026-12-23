@@ -1,7 +1,9 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -44,11 +46,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -65,14 +70,21 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.PlaylistSummary
+import com.example.ui.UiEvent
+import com.example.ui.components.rememberIsTelevision
 import com.example.ui.components.tvFocusRing
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.launch
 
 @Composable
 fun PlaylistsPane(
   playlists: List<PlaylistSummary>,
   activePlaylistId: Long?,
   busyPlaylistActions: Map<Long, String> = emptyMap(),
+  events: SharedFlow<UiEvent> = remember { MutableSharedFlow() },
   onSelectPlaylist: (Long) -> Unit,
   onManageFolders: (Long) -> Unit,
   onRescanPlaylist: (Long) -> Unit = {},
@@ -82,17 +94,50 @@ fun PlaylistsPane(
   onDeletePlaylist: (Long) -> Unit,
   onBrowseNasClick: () -> Unit,
   focusFirstPlaylistTrigger: Int = 0,
+  onMoveLeftToRail: () -> Boolean = { false },
   modifier: Modifier = Modifier,
 ) {
   var showCreateDialog by remember { mutableStateOf(false) }
   var renamingPlaylist by remember { mutableStateOf<PlaylistSummary?>(null) }
   var deletingPlaylist by remember { mutableStateOf<PlaylistSummary?>(null) }
   var pruningPlaylist by remember { mutableStateOf<PlaylistSummary?>(null) }
+  var activeCardId by remember { mutableStateOf<Long?>(null) }
+  var focusedCardId by remember { mutableStateOf<Long?>(null) }
+  val isTv = rememberIsTelevision()
   val firstPlaylistFocusRequester = remember { FocusRequester() }
   val newPlaylistFocusRequester = remember { FocusRequester() }
+  val hasOpenDialog =
+    showCreateDialog || renamingPlaylist != null || deletingPlaylist != null || pruningPlaylist != null
+
+  LaunchedEffect(events, isTv, hasOpenDialog) {
+    events.collect { event ->
+      if (event is UiEvent.RemoteMenuTap && isTv && !hasOpenDialog) {
+        if (activeCardId != null) {
+          activeCardId = null
+        } else {
+          focusedCardId?.let { targetId ->
+            if (playlists.any { it.id == targetId }) {
+              activeCardId = targetId
+            }
+          }
+        }
+      }
+    }
+  }
+
+  BackHandler(enabled = activeCardId != null) {
+    activeCardId = null
+  }
+
+  LaunchedEffect(playlists) {
+    if (activeCardId != null && playlists.none { it.id == activeCardId }) {
+      activeCardId = null
+    }
+  }
 
   LaunchedEffect(focusFirstPlaylistTrigger, playlists.isNotEmpty()) {
     if (focusFirstPlaylistTrigger > 0) {
+      activeCardId = null
       delay(50L)
       if (playlists.isNotEmpty()) {
         runCatching { firstPlaylistFocusRequester.requestFocus() }
@@ -126,8 +171,15 @@ fun PlaylistsPane(
               Modifier.heightIn(min = 48.dp)
                 .focusRequester(newPlaylistFocusRequester)
                 .onPreviewKeyEvent { ev ->
-                  if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionDown && playlists.isNotEmpty()) {
-                    runCatching { firstPlaylistFocusRequester.requestFocus() }.isSuccess
+                  if (ev.type == KeyEventType.KeyDown) {
+                    when (ev.key) {
+                      Key.DirectionDown ->
+                        if (playlists.isNotEmpty()) {
+                          runCatching { firstPlaylistFocusRequester.requestFocus() }.isSuccess
+                        } else false
+                      Key.DirectionLeft -> onMoveLeftToRail()
+                      else -> false
+                    }
                   } else false
                 }
                 .tvFocusRing(RoundedCornerShape(24.dp))
@@ -161,8 +213,15 @@ fun PlaylistsPane(
               Modifier.heightIn(min = 48.dp)
                 .focusRequester(newPlaylistFocusRequester)
                 .onPreviewKeyEvent { ev ->
-                  if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionDown && playlists.isNotEmpty()) {
-                    runCatching { firstPlaylistFocusRequester.requestFocus() }.isSuccess
+                  if (ev.type == KeyEventType.KeyDown) {
+                    when (ev.key) {
+                      Key.DirectionDown ->
+                        if (playlists.isNotEmpty()) {
+                          runCatching { firstPlaylistFocusRequester.requestFocus() }.isSuccess
+                        } else false
+                      Key.DirectionLeft -> onMoveLeftToRail()
+                      else -> false
+                    }
                   } else false
                 }
                 .tvFocusRing(RoundedCornerShape(24.dp))
@@ -210,13 +269,14 @@ fun PlaylistsPane(
         ) {
           itemsIndexed(playlists, key = { _, item -> item.id }) { index, playlist ->
             val isActive = playlist.id == activePlaylistId
+            val isCardInEditMode = isTv && activeCardId == playlist.id
             val cardModifier =
               Modifier
                 .then(if (index == 0) Modifier.focusRequester(firstPlaylistFocusRequester) else Modifier)
                 .then(
                   if (index < columns) {
                     Modifier.onPreviewKeyEvent { ev ->
-                      if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
+                      if (!isCardInEditMode && ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
                         runCatching { newPlaylistFocusRequester.requestFocus() }.isSuccess
                       } else false
                     }
@@ -225,6 +285,8 @@ fun PlaylistsPane(
             PlaylistCard(
               playlist = playlist,
               isActive = isActive,
+              isTv = isTv,
+              isCardEditMode = isCardInEditMode,
               busyLabel = busyPlaylistActions[playlist.id],
               onPlay = { onSelectPlaylist(playlist.id) },
               onManageFolders = { onManageFolders(playlist.id) },
@@ -232,6 +294,16 @@ fun PlaylistsPane(
               onPrune = { pruningPlaylist = playlist },
               onRename = { renamingPlaylist = playlist },
               onDelete = { deletingPlaylist = playlist },
+              onEnterCardMode = { activeCardId = playlist.id },
+              onExitCardMode = { activeCardId = null },
+              onCardFocusChange = { focused ->
+                if (focused) {
+                  focusedCardId = playlist.id
+                } else if (focusedCardId == playlist.id) {
+                  focusedCardId = null
+                }
+              },
+              onMoveLeftFromCard = if (index % columns == 0) onMoveLeftToRail else null,
               modifier = cardModifier,
             )
           }
@@ -334,6 +406,8 @@ fun PlaylistsPane(
 private fun PlaylistCard(
   playlist: PlaylistSummary,
   isActive: Boolean,
+  isTv: Boolean,
+  isCardEditMode: Boolean,
   busyLabel: String?,
   onPlay: () -> Unit,
   onManageFolders: () -> Unit,
@@ -341,11 +415,58 @@ private fun PlaylistCard(
   onPrune: () -> Unit,
   onRename: () -> Unit,
   onDelete: () -> Unit,
+  onEnterCardMode: () -> Unit,
+  onExitCardMode: () -> Unit,
+  onCardFocusChange: (Boolean) -> Unit = {},
+  onMoveLeftFromCard: (() -> Boolean)? = null,
   modifier: Modifier = Modifier,
 ) {
   val isBusy = busyLabel != null
+  val canFocusActions = !isTv || isCardEditMode
+  val scope = rememberCoroutineScope()
+  val cardFocusRequester = remember { FocusRequester() }
+  val foldersFocusRequester = remember { FocusRequester() }
+  val renameFocusRequester = remember { FocusRequester() }
+  val deleteFocusRequester = remember { FocusRequester() }
+  val rescanFocusRequester = remember { FocusRequester() }
+  val pruneFocusRequester = remember { FocusRequester() }
+  var isCardFocused by remember { mutableStateOf(false) }
+  var wasCardEditMode by remember { mutableStateOf(false) }
+  var isEnterHeld by remember { mutableStateOf(false) }
+  var longPressTriggered by remember { mutableStateOf(false) }
+  var swallowEnterUp by remember { mutableStateOf(false) }
+  var holdJob by remember { mutableStateOf<Job?>(null) }
+
+  LaunchedEffect(isCardEditMode) {
+    if (isCardEditMode) {
+      wasCardEditMode = true
+      delay(16L)
+      runCatching { foldersFocusRequester.requestFocus() }
+    } else if (wasCardEditMode) {
+      wasCardEditMode = false
+      swallowEnterUp = false
+      delay(16L)
+      runCatching { cardFocusRequester.requestFocus() }
+    }
+  }
+
+  LaunchedEffect(isBusy, isCardEditMode) {
+    if (isBusy && isCardEditMode) {
+      onExitCardMode()
+    }
+  }
+
+  val isEnterKey: (Key) -> Boolean = { key ->
+    key == Key.DirectionCenter || key == Key.Enter || key == Key.NumPadEnter
+  }
+
+  val editBorderColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
+
   Card(
-    onClick = onPlay,
+    onClick = {
+      if (!isTv) onPlay()
+      else if (!isCardEditMode && !swallowEnterUp) onPlay()
+    },
     colors =
       CardDefaults.cardColors(
         containerColor =
@@ -355,6 +476,83 @@ private fun PlaylistCard(
     modifier =
       modifier
         .fillMaxWidth()
+        .focusRequester(cardFocusRequester)
+        .onFocusChanged { state ->
+          isCardFocused = state.isFocused
+          onCardFocusChange(state.isFocused)
+          if (!state.isFocused && !state.hasFocus) {
+            holdJob?.cancel()
+            holdJob = null
+            isEnterHeld = false
+            longPressTriggered = false
+          }
+        }
+        .onPreviewKeyEvent { ev ->
+          if (!isTv) return@onPreviewKeyEvent false
+          if (isCardEditMode) {
+            if (ev.type == KeyEventType.KeyDown && ev.key == Key.Escape) {
+              onExitCardMode()
+              return@onPreviewKeyEvent true
+            }
+            if (isEnterKey(ev.key) && swallowEnterUp) {
+              if (ev.type == KeyEventType.KeyUp) {
+                swallowEnterUp = false
+                isEnterHeld = false
+                longPressTriggered = false
+              }
+              return@onPreviewKeyEvent true
+            }
+            return@onPreviewKeyEvent false
+          }
+
+          if (isCardFocused && isEnterKey(ev.key)) {
+            when (ev.type) {
+              KeyEventType.KeyDown -> {
+                if (ev.nativeKeyEvent.repeatCount == 0 && !isEnterHeld) {
+                  isEnterHeld = true
+                  longPressTriggered = false
+                  holdJob?.cancel()
+                  holdJob =
+                    scope.launch {
+                      delay(450L)
+                      if (isEnterHeld) {
+                        longPressTriggered = true
+                        swallowEnterUp = true
+                        onEnterCardMode()
+                      }
+                    }
+                }
+                true
+              }
+              KeyEventType.KeyUp -> {
+                holdJob?.cancel()
+                holdJob = null
+                val wasLong = longPressTriggered
+                isEnterHeld = false
+                longPressTriggered = false
+                if (!wasLong && !ev.nativeKeyEvent.isCanceled) {
+                  onPlay()
+                }
+                true
+              }
+              else -> false
+            }
+          } else if (
+            onMoveLeftFromCard != null &&
+              isCardFocused &&
+              ev.type == KeyEventType.KeyDown &&
+              ev.key == Key.DirectionLeft
+          ) {
+            onMoveLeftFromCard()
+          } else {
+            false
+          }
+        }
+        .then(
+          if (isCardEditMode) {
+            Modifier.border(width = 1.dp, color = editBorderColor, shape = RoundedCornerShape(12.dp))
+          } else Modifier
+        )
         .tvFocusRing(RoundedCornerShape(12.dp))
         .testTag("playlist_card_${playlist.id}"),
   ) {
@@ -385,7 +583,22 @@ private fun PlaylistCard(
         Row {
           IconButton(
             onClick = onManageFolders,
-            modifier = Modifier.tvFocusRing(RoundedCornerShape(24.dp)).testTag("manage_folders_${playlist.id}"),
+            modifier =
+              Modifier.focusRequester(foldersFocusRequester)
+                .focusProperties { canFocus = canFocusActions }
+                .onPreviewKeyEvent { ev ->
+                  if (isCardEditMode && ev.type == KeyEventType.KeyDown) {
+                    when (ev.key) {
+                      Key.DirectionLeft, Key.DirectionUp -> true
+                      Key.DirectionDown ->
+                        if (!isBusy) runCatching { rescanFocusRequester.requestFocus() }.isSuccess
+                        else true
+                      else -> false
+                    }
+                  } else false
+                }
+                .tvFocusRing(RoundedCornerShape(24.dp))
+                .testTag("manage_folders_${playlist.id}"),
           ) {
             Icon(
               painter = painterResource(R.drawable.ic_folder_open),
@@ -394,13 +607,46 @@ private fun PlaylistCard(
           }
           IconButton(
             onClick = onRename,
-            modifier = Modifier.tvFocusRing(RoundedCornerShape(24.dp)).testTag("rename_playlist_${playlist.id}"),
+            modifier =
+              Modifier.focusRequester(renameFocusRequester)
+                .focusProperties { canFocus = canFocusActions }
+                .onPreviewKeyEvent { ev ->
+                  if (isCardEditMode && ev.type == KeyEventType.KeyDown) {
+                    when (ev.key) {
+                      Key.DirectionUp -> true
+                      Key.DirectionDown ->
+                        if (!isBusy) runCatching { rescanFocusRequester.requestFocus() }.isSuccess
+                        else true
+                      else -> false
+                    }
+                  } else false
+                }
+                .tvFocusRing(RoundedCornerShape(24.dp))
+                .testTag("rename_playlist_${playlist.id}"),
           ) {
             Icon(Icons.Outlined.Edit, contentDescription = "Rename playlist")
           }
           IconButton(
             onClick = onDelete,
-            modifier = Modifier.tvFocusRing(RoundedCornerShape(24.dp)).testTag("delete_playlist_${playlist.id}"),
+            modifier =
+              Modifier.focusRequester(deleteFocusRequester)
+                .focusProperties { canFocus = canFocusActions }
+                .onPreviewKeyEvent { ev ->
+                  if (isCardEditMode && ev.type == KeyEventType.KeyDown) {
+                    when (ev.key) {
+                      Key.DirectionRight, Key.DirectionUp -> true
+                      Key.DirectionDown ->
+                        if (!isBusy) {
+                          val target =
+                            if (playlist.trackCount > 0) pruneFocusRequester else rescanFocusRequester
+                          runCatching { target.requestFocus() }.isSuccess
+                        } else true
+                      else -> false
+                    }
+                  } else false
+                }
+                .tvFocusRing(RoundedCornerShape(24.dp))
+                .testTag("delete_playlist_${playlist.id}"),
           ) {
             Icon(Icons.Outlined.Delete, contentDescription = "Delete playlist")
           }
@@ -532,6 +778,20 @@ private fun PlaylistCard(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 modifier =
                   Modifier.height(48.dp)
+                    .focusRequester(rescanFocusRequester)
+                    .focusProperties { canFocus = canFocusActions }
+                    .onPreviewKeyEvent { ev ->
+                      if (isCardEditMode && ev.type == KeyEventType.KeyDown) {
+                        when (ev.key) {
+                          Key.DirectionLeft, Key.DirectionDown -> true
+                          Key.DirectionUp ->
+                            runCatching { foldersFocusRequester.requestFocus() }.isSuccess
+                          Key.DirectionRight ->
+                            if (playlist.trackCount > 0) false else true
+                          else -> false
+                        }
+                      } else false
+                    }
                     .tvFocusRing(RoundedCornerShape(24.dp))
                     .testTag("rescan_playlist_${playlist.id}"),
               ) {
@@ -549,6 +809,18 @@ private fun PlaylistCard(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 modifier =
                   Modifier.height(48.dp)
+                    .focusRequester(pruneFocusRequester)
+                    .focusProperties { canFocus = canFocusActions }
+                    .onPreviewKeyEvent { ev ->
+                      if (isCardEditMode && ev.type == KeyEventType.KeyDown) {
+                        when (ev.key) {
+                          Key.DirectionRight, Key.DirectionDown -> true
+                          Key.DirectionUp ->
+                            runCatching { deleteFocusRequester.requestFocus() }.isSuccess
+                          else -> false
+                        }
+                      } else false
+                    }
                     .tvFocusRing(RoundedCornerShape(24.dp))
                     .testTag("prune_playlist_${playlist.id}"),
               ) {

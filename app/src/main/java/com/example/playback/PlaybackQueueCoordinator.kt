@@ -374,29 +374,12 @@ class PlaybackQueueCoordinator(
  */
 fun TrackEntity.toLightweightMediaItem(
   uriResolver: ((TrackEntity) -> Uri?)? = null,
-  playlistName: String = "",
 ): MediaItem {
-  val cleanPlaylist = playlistName.trim()
-  val displayArtist =
-    if (cleanPlaylist.isNotBlank()) {
-      listOfNotNull(artist.takeIf { it.isNotBlank() }, cleanPlaylist).joinToString(" • ")
-    } else {
-      artist
-    }
-  val displayAlbum =
-    if (cleanPlaylist.isNotBlank()) {
-      if (album.isNotBlank()) "$album • $cleanPlaylist" else cleanPlaylist
-    } else {
-      album
-    }
   val metadataBuilder =
     MediaMetadata.Builder()
       .setTitle(title)
-      .setArtist(displayArtist)
-      .setAlbumTitle(displayAlbum)
-      .apply {
-        if (cleanPlaylist.isNotBlank()) setSubtitle(cleanPlaylist)
-      }
+      .setArtist(artist)
+      .setAlbumTitle(album)
 
   if (!artworkPath.isNullOrBlank()) {
     metadataBuilder.setArtworkUri(Uri.fromFile(File(artworkPath)))

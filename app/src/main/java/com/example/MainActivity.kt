@@ -26,6 +26,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.ThemeMode
+import com.example.ui.AppDestination
 import com.example.ui.NtmifyApp
 import com.example.ui.NtmifyViewModel
 import com.example.ui.theme.NtmifyTheme
@@ -43,11 +44,15 @@ class MainActivity : ComponentActivity() {
   private var pendingScanKeyCode: Int? = null
   private var isHoldingScanKey = false
   private var scanHoldRunnable: Runnable? = null
+  private var isMenuKeyDown = false
+  private var isHoldingMenuKey = false
+  private var menuHoldRunnable: Runnable? = null
 
   private companion object {
     const val SCAN_HOLD_THRESHOLD_MS = 450L
     const val SCAN_REPEAT_INTERVAL_MS = 250L
     const val SCAN_STEP_MS = 10_000L
+    const val MENU_HOLD_THRESHOLD_MS = 450L
     const val SCREEN_WAKELOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
   }
 
@@ -74,7 +79,9 @@ class MainActivity : ComponentActivity() {
         }
     }
     applyFullscreen(true)
-    window.decorView.post { applyFullscreen(fullscreenActive) }
+    window.decorView.post {
+      if (!isDestroyed && !isFinishing) applyFullscreen(fullscreenActive)
+    }
 
     app = application as NtmifyApplication
 
@@ -104,7 +111,9 @@ class MainActivity : ComponentActivity() {
       LaunchedEffect(uiState.isFullscreen) {
         fullscreenActive = uiState.isFullscreen
         applyFullscreen(uiState.isFullscreen)
-        window.decorView.post { applyFullscreen(fullscreenActive) }
+        window.decorView.post {
+          if (!isDestroyed && !isFinishing) applyFullscreen(fullscreenActive)
+        }
       }
 
       // Keep screen awake whenever Keep Screen On is enabled AND music is playing
@@ -144,33 +153,25 @@ class MainActivity : ComponentActivity() {
     }
     applyKeepScreenOn(keepScreenOnActive, renewWakeLock = true)
     applyFullscreen(fullscreenActive)
-    window.decorView.post { applyFullscreen(fullscreenActive) }
+    window.decorView.post {
+      if (!isDestroyed && !isFinishing) applyFullscreen(fullscreenActive)
+    }
   }
 
   override fun onPause() {
     activityResumed = false
     releaseScreenWakeLock()
     cancelPendingScanKey()
+    cancelPendingMenuKey()
     super.onPause()
   }
 
   override fun onDestroy() {
     activityResumed = false
+    activeViewModel = null
     releaseScreenWakeLock()
     cancelPendingScanKey()
-    if (isFinishing && !isChangingConfigurations) {
-      runCatching {
-        app.playbackController.pause()
-        app.playbackController.release()
-      }
-      runCatching {
-        stopService(android.content.Intent(this, com.example.playback.NtmifyPlaybackService::class.java))
-      }
-      android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
-        { android.os.Process.killProcess(android.os.Process.myPid()) },
-        120L,
-      )
-    }
+    cancelPendingMenuKey()
     super.onDestroy()
   }
 
@@ -179,6 +180,13 @@ class MainActivity : ComponentActivity() {
     scanHoldRunnable = null
     pendingScanKeyCode = null
     isHoldingScanKey = false
+  }
+
+  private fun cancelPendingMenuKey() {
+    menuHoldRunnable?.let { remoteScanHandler.removeCallbacks(it) }
+    menuHoldRunnable = null
+    isMenuKeyDown = false
+    isHoldingMenuKey = false
   }
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -267,6 +275,47 @@ class MainActivity : ComponentActivity() {
         }
       }
       return true
+    }
+
+    if (keyCode == KeyEvent.KEYCODE_MENU) {
+      val vm = activeViewModel
+      val dest = vm?.currentDestination
+      if (vm != null && (dest == AppDestination.PLAYER || dest == AppDestination.PLAYLISTS)) {
+        if (dest == AppDestination.PLAYLISTS) {
+          if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            vm.onRemoteMenuTap()
+          }
+          return true
+        }
+        when (event.action) {
+          KeyEvent.ACTION_DOWN -> {
+            if (event.repeatCount == 0 && !isMenuKeyDown) {
+              cancelPendingMenuKey()
+              isMenuKeyDown = true
+              isHoldingMenuKey = false
+              val runnable =
+                Runnable {
+                  if (!isMenuKeyDown) return@Runnable
+                  isHoldingMenuKey = true
+                  vm.onRemoteMenuHold()
+                }
+              menuHoldRunnable = runnable
+              remoteScanHandler.postDelayed(runnable, MENU_HOLD_THRESHOLD_MS)
+            }
+            return true
+          }
+          KeyEvent.ACTION_UP -> {
+            val wasDown = isMenuKeyDown
+            val wasHolding = isHoldingMenuKey
+            cancelPendingMenuKey()
+            if (wasDown && !wasHolding && !event.isCanceled) {
+              vm.onRemoteMenuTap()
+            }
+            return true
+          }
+        }
+        return true
+      }
     }
 
     val isMediaKey =

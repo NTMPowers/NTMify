@@ -11,8 +11,10 @@ import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.FlagSet
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -34,11 +36,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import java.util.concurrent.CopyOnWriteArraySet
 import kotlinx.coroutines.cancel
 
 class NtmifyPlaybackService : MediaLibraryService() {
 
+  private companion object {
+    const val PLAYLIST_OVERLAY_DURATION_MS = 2_800L
+  }
+
   private var mediaSession: MediaLibrarySession? = null
+  private var sessionPlayerRef: ForwardingPlayer? = null
+  private val sessionListeners = CopyOnWriteArraySet<Player.Listener>()
+  @Volatile private var playlistOverlayName: String? = null
+  private var clearPlaylistOverlayRunnable: Runnable? = null
+  private var retryRunnable: Runnable? = null
+  private var advanceRunnable: Runnable? = null
+
   private var wifiLock: WifiManager.WifiLock? = null
   private val mainHandler = Handler(Looper.getMainLooper())
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -99,6 +113,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
           updateWifiLock(isPlaying)
           if (isPlaying) {
+            cancelPlaybackErrorRunnables()
             activeTrackRetryCount = 0
             lastFailedTrackId = null
             waitingForRecovery = false
@@ -111,6 +126,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
           if (playbackState == Player.STATE_READY) {
+            cancelPlaybackErrorRunnables()
             activeTrackRetryCount = 0
             lastFailedTrackId = null
             waitingForRecovery = false
@@ -120,6 +136,8 @@ class NtmifyPlaybackService : MediaLibraryService() {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
           if (isMutatingWindow) return
           try {
+            clearPlaylistTitleOverlay()
+            cancelPlaybackErrorRunnables()
             val mediaId = mediaItem?.mediaId?.toLongOrNull()
             coordinator.onTrackTransition(mediaId)
             activeTrackRetryCount = 0
@@ -129,8 +147,14 @@ class NtmifyPlaybackService : MediaLibraryService() {
           }
         }
 
+        override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+          if (playlistOverlayName != null) {
+            emitSessionMetadataChanged()
+          }
+        }
+
         override fun onPlayerError(error: PlaybackException) {
-          mainHandler.removeCallbacksAndMessages(null)
+          cancelPlaybackErrorRunnables()
           val failedId = player.currentMediaItem?.mediaId?.toLongOrNull() ?: coordinator.getCurrentTrackId()
           val failedTrack = coordinator.getTrackById(failedId)
 
@@ -138,8 +162,9 @@ class NtmifyPlaybackService : MediaLibraryService() {
           if (failedId != null && (failedId != lastFailedTrackId || activeTrackRetryCount < 1)) {
             lastFailedTrackId = failedId
             activeTrackRetryCount++
-            mainHandler.postDelayed(
-              {
+            val retry =
+              Runnable {
+                retryRunnable = null
                 try {
                   if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
                     player.prepare()
@@ -147,9 +172,9 @@ class NtmifyPlaybackService : MediaLibraryService() {
                   }
                 } catch (_: Throwable) {
                 }
-              },
-              SourceConfig.ACTIVE_TRACK_RETRY_DELAY_MS,
-            )
+              }
+            retryRunnable = retry
+            mainHandler.postDelayed(retry, SourceConfig.ACTIVE_TRACK_RETRY_DELAY_MS)
             return
           }
 
@@ -166,17 +191,20 @@ class NtmifyPlaybackService : MediaLibraryService() {
           val nextAvailable = coordinator.advanceToNextAvailable(afterTrackId = failedId)
           if (nextAvailable != null && coordinator.hasAnyAvailableTrack()) {
             waitingForRecovery = false
-            mainHandler.postDelayed(
-              {
+            val advance =
+              Runnable {
+                advanceRunnable = null
                 try {
+                  clearPlaylistTitleOverlay()
                   applyFreshWindow(player, coordinator, playWhenReady = true)
                 } catch (_: Throwable) {
                 }
-              },
-              SourceConfig.SKIP_TO_NEXT_DELAY_MS,
-            )
+              }
+            advanceRunnable = advance
+            mainHandler.postDelayed(advance, SourceConfig.SKIP_TO_NEXT_DELAY_MS)
           } else {
             waitingForRecovery = true
+            clearPlaylistTitleOverlay()
             isMutatingWindow = true
             try {
               player.stop()
@@ -243,6 +271,42 @@ class NtmifyPlaybackService : MediaLibraryService() {
     // skipping via ACTION_SKIP_NEXT / ACTION_SKIP_PREVIOUS custom commands.
     val sessionPlayer =
       object : ForwardingPlayer(player) {
+        override fun addListener(listener: Player.Listener) {
+          sessionListeners.add(listener)
+          super.addListener(listener)
+        }
+
+        override fun removeListener(listener: Player.Listener) {
+          sessionListeners.remove(listener)
+          super.removeListener(listener)
+        }
+
+        override fun getMediaMetadata(): MediaMetadata {
+          val base = super.getMediaMetadata()
+          val overlay = playlistOverlayName ?: return base
+          return buildOverlayMetadata(base, overlay)
+        }
+
+        override fun getCurrentMediaItem(): MediaItem? {
+          val item = super.getCurrentMediaItem() ?: return null
+          val overlay = playlistOverlayName ?: return item
+          return item.buildUpon()
+            .setMediaMetadata(buildOverlayMetadata(item.mediaMetadata, overlay))
+            .build()
+        }
+
+        override fun getMediaItemAt(index: Int): MediaItem {
+          val item = super.getMediaItemAt(index)
+          val overlay = playlistOverlayName ?: return item
+          return if (index == currentMediaItemIndex) {
+            item.buildUpon()
+              .setMediaMetadata(buildOverlayMetadata(item.mediaMetadata, overlay))
+              .build()
+          } else {
+            item
+          }
+        }
+
         override fun getAvailableCommands(): Player.Commands =
           super.getAvailableCommands()
             .buildUpon()
@@ -268,6 +332,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
           return super.isCommandAvailable(command)
         }
       }
+    sessionPlayerRef = sessionPlayer
 
     val libraryCallback =
       NtmifyAutoLibraryCallback(
@@ -303,6 +368,8 @@ class NtmifyPlaybackService : MediaLibraryService() {
   ) {
     when (action) {
       PlaybackCommands.ACTION_LOAD_QUEUE -> {
+        clearPlaylistTitleOverlay()
+        cancelPlaybackErrorRunnables()
         waitingForRecovery = false
         val playWhenReady = args.getBoolean(PlaybackCommands.ARG_PLAY_WHEN_READY, true)
         applyFreshWindow(player, coordinator, playWhenReady = playWhenReady)
@@ -323,6 +390,8 @@ class NtmifyPlaybackService : MediaLibraryService() {
       }
 
       PlaybackCommands.ACTION_STOP_ALL_UNAVAILABLE -> {
+        clearPlaylistTitleOverlay()
+        cancelPlaybackErrorRunnables()
         waitingForRecovery = true
         isMutatingWindow = true
         try {
@@ -359,6 +428,8 @@ class NtmifyPlaybackService : MediaLibraryService() {
       }
 
       PlaybackCommands.ACTION_PLAY_INDEX -> {
+        clearPlaylistTitleOverlay()
+        cancelPlaybackErrorRunnables()
         waitingForRecovery = false
         val targetTrackId = coordinator.getCurrentTrackId()
         var foundWindowIdx = -1
@@ -480,11 +551,13 @@ class NtmifyPlaybackService : MediaLibraryService() {
           app.hasPerformedInitialRandomize = true
           app.sourceAvailabilityMonitor.registerTracks(shuffled)
           mainHandler.post {
+            cancelPlaybackErrorRunnables()
             waitingForRecovery = false
             coordinator.setPlaylistName(nextPlaylist.name)
             coordinator.setUnavailableSourceKeys(app.sourceAvailabilityMonitor.unavailableKeys.value)
             coordinator.setQueue(shuffled, startIndex = 0)
             applyFreshWindow(player, coordinator, playWhenReady = true)
+            showPlaylistTitleOverlay(nextPlaylist.name)
             notifyChildrenChangedAll(AutoLibraryIds.PLAYLISTS_ID, playlists.size)
           }
         }
@@ -569,9 +642,8 @@ class NtmifyPlaybackService : MediaLibraryService() {
         player.clearMediaItems()
         return
       }
-      val playlistName = coordinator.getPlaylistName()
       val mediaItems =
-        window.items.map { it.toLightweightMediaItem(coordinator::resolveUri, playlistName) }
+        window.items.map { it.toLightweightMediaItem(coordinator::resolveUri) }
       player.setMediaItems(mediaItems, window.currentOffset, 0L)
       player.shuffleModeEnabled = false
       applyEffectiveRepeatMode(player, coordinator)
@@ -631,12 +703,11 @@ class NtmifyPlaybackService : MediaLibraryService() {
         if (curIdx > 0) {
           player.removeMediaItems(0, curIdx)
         }
-        val playlistName = coordinator.getPlaylistName()
         if (before.isNotEmpty()) {
-          player.addMediaItems(0, before.map { it.toLightweightMediaItem(coordinator::resolveUri, playlistName) })
+          player.addMediaItems(0, before.map { it.toLightweightMediaItem(coordinator::resolveUri) })
         }
         if (after.isNotEmpty()) {
-          player.addMediaItems(after.map { it.toLightweightMediaItem(coordinator::resolveUri, playlistName) })
+          player.addMediaItems(after.map { it.toLightweightMediaItem(coordinator::resolveUri) })
         }
       }
       return
@@ -647,7 +718,6 @@ class NtmifyPlaybackService : MediaLibraryService() {
       player.removeMediaItems(0, removeCount)
     }
 
-    val playlistName = coordinator.getPlaylistName()
     var currentIdxNow = player.currentMediaItemIndex
     if (currentIdxNow < PlaybackQueueCoordinator.WINDOW_PREV_COUNT) {
       val toPrepend = mutableListOf<MediaItem>()
@@ -655,7 +725,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
       while (currentIdxNow + toPrepend.size < PlaybackQueueCoordinator.WINDOW_PREV_COUNT) {
         val prev = coordinator.previousBeforeTrackId(firstId) ?: break
         if (prev.id == player.currentMediaItem?.mediaId?.toLongOrNull()) break
-        toPrepend.add(0, prev.toLightweightMediaItem(coordinator::resolveUri, playlistName))
+        toPrepend.add(0, prev.toLightweightMediaItem(coordinator::resolveUri))
         firstId = prev.id
       }
       if (toPrepend.isNotEmpty()) {
@@ -673,12 +743,70 @@ class NtmifyPlaybackService : MediaLibraryService() {
       for (i in 0 until needed) {
         val next = coordinator.nextAfterTrackId(lastId) ?: break
         if (next.id == activeId) break
-        toAppend.add(next.toLightweightMediaItem(coordinator::resolveUri, playlistName))
+        toAppend.add(next.toLightweightMediaItem(coordinator::resolveUri))
         lastId = next.id
       }
       if (toAppend.isNotEmpty()) {
         player.addMediaItems(toAppend)
       }
+    }
+  }
+
+  private fun cancelPlaybackErrorRunnables() {
+    retryRunnable?.let { mainHandler.removeCallbacks(it) }
+    retryRunnable = null
+    advanceRunnable?.let { mainHandler.removeCallbacks(it) }
+    advanceRunnable = null
+  }
+
+  private fun buildOverlayMetadata(base: MediaMetadata, playlistName: String): MediaMetadata =
+    base.buildUpon()
+      .setTitle(playlistName)
+      .setDisplayTitle(playlistName)
+      .setArtist("Playlist")
+      .setSubtitle(null)
+      .build()
+
+  private fun showPlaylistTitleOverlay(playlistName: String) {
+    val clean = playlistName.trim()
+    if (clean.isEmpty()) return
+    clearPlaylistOverlayRunnable?.let { mainHandler.removeCallbacks(it) }
+    playlistOverlayName = clean
+    emitSessionMetadataChanged()
+    val clearTask = Runnable { clearPlaylistTitleOverlay() }
+    clearPlaylistOverlayRunnable = clearTask
+    mainHandler.postDelayed(clearTask, PLAYLIST_OVERLAY_DURATION_MS)
+  }
+
+  private fun clearPlaylistTitleOverlay() {
+    clearPlaylistOverlayRunnable?.let { mainHandler.removeCallbacks(it) }
+    clearPlaylistOverlayRunnable = null
+    if (playlistOverlayName == null) return
+    playlistOverlayName = null
+    emitSessionMetadataChanged()
+  }
+
+  @OptIn(UnstableApi::class)
+  private fun emitSessionMetadataChanged() {
+    val send = {
+      val sp = sessionPlayerRef
+      if (sp != null) {
+        val effectiveMeta = sp.mediaMetadata
+        val events =
+          Player.Events(FlagSet.Builder().add(Player.EVENT_MEDIA_METADATA_CHANGED).build())
+        for (listener in sessionListeners) {
+          try {
+            listener.onMediaMetadataChanged(effectiveMeta)
+            listener.onEvents(sp, events)
+          } catch (_: Throwable) {
+          }
+        }
+      }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      send()
+    } else {
+      mainHandler.post(send)
     }
   }
 
@@ -698,6 +826,10 @@ class NtmifyPlaybackService : MediaLibraryService() {
     mediaSession
 
   override fun onTaskRemoved(rootIntent: Intent?) {
+    cancelPlaybackErrorRunnables()
+    clearPlaylistOverlayRunnable?.let { mainHandler.removeCallbacks(it) }
+    clearPlaylistOverlayRunnable = null
+    playlistOverlayName = null
     mainHandler.removeCallbacksAndMessages(null)
     updateWifiLock(false)
     mediaSession?.player?.run {
@@ -713,15 +845,17 @@ class NtmifyPlaybackService : MediaLibraryService() {
     } catch (_: Throwable) {
     }
     stopSelf()
-    mainHandler.postDelayed(
-      { android.os.Process.killProcess(android.os.Process.myPid()) },
-      150L,
-    )
   }
 
   override fun onDestroy() {
+    cancelPlaybackErrorRunnables()
+    clearPlaylistOverlayRunnable?.let { mainHandler.removeCallbacks(it) }
+    clearPlaylistOverlayRunnable = null
+    playlistOverlayName = null
     serviceScope.cancel()
     mainHandler.removeCallbacksAndMessages(null)
+    sessionListeners.clear()
+    sessionPlayerRef = null
     updateWifiLock(false)
     mediaSession?.run {
       try {

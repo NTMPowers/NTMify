@@ -142,6 +142,8 @@ fun NtmifyApp(
           osdNoticeText = event.text
           osdNoticeSeq++
         }
+        UiEvent.RemoteMenuTap,
+        UiEvent.RemoteMenuHold -> Unit
       }
     }
   }
@@ -188,6 +190,7 @@ fun NtmifyApp(
   var showExitConfirm by remember { mutableStateOf(false) }
   val filterFocusRequester = remember { FocusRequester() }
   val playPauseFocusRequester = remember { FocusRequester() }
+  val repeatFocusRequester = remember { FocusRequester() }
   val navPlayerFocusRequester = remember { FocusRequester() }
   val navPlaylistsFocusRequester = remember { FocusRequester() }
   val navNasFocusRequester = remember { FocusRequester() }
@@ -202,34 +205,14 @@ fun NtmifyApp(
       AppDestination.NAS -> navNasFocusRequester
     }
 
-  val onDpadRightFromTopRail: () -> Boolean = {
+  val onDpadRightFromRail: () -> Boolean = {
     if (!isTv) {
       false
     } else {
       when (uiState.destination) {
         AppDestination.PLAYER ->
-          if (uiState.queueTracks.isNotEmpty()) {
-            runCatching { filterFocusRequester.requestFocus() }.isSuccess
-          } else {
-            false
-          }
-        AppDestination.PLAYLISTS -> {
-          focusFirstPlaylistTrigger++
-          true
-        }
-        AppDestination.NAS -> {
-          focusFirstFileTrigger++
-          true
-        }
-      }
-    }
-  }
-  val onDpadRightFromBottomRail: () -> Boolean = {
-    if (!isTv) {
-      false
-    } else {
-      when (uiState.destination) {
-        AppDestination.PLAYER -> runCatching { playPauseFocusRequester.requestFocus() }.isSuccess
+          runCatching { repeatFocusRequester.requestFocus() }.isSuccess ||
+            runCatching { playPauseFocusRequester.requestFocus() }.isSuccess
         AppDestination.PLAYLISTS -> {
           focusFirstPlaylistTrigger++
           true
@@ -316,12 +299,9 @@ fun NtmifyApp(
                       Modifier.fillMaxSize()
                         .padding(vertical = 12.dp)
                         .focusProperties {
-                          // When focus falls back or moves Left into the rail from Playlists/Files,
-                          // always target the active tab instead of arbitrarily snapping to Player.
+                          // When focus enters the rail from any content pane, always target the active tab.
                           onEnter = {
-                            if (uiState.destination != AppDestination.PLAYER) {
-                              activeRailFocusRequester.requestFocus()
-                            }
+                            runCatching { activeRailFocusRequester.requestFocus() }
                           }
                         }
                         .focusGroup(),
@@ -345,7 +325,7 @@ fun NtmifyApp(
                       },
                       iconRes = R.drawable.ic_library_music,
                       label = stringResource(R.string.nav_player),
-                      onMoveRight = onDpadRightFromTopRail,
+                      onMoveRight = onDpadRightFromRail,
                       focusRequester = navPlayerFocusRequester,
                       testTag = "nav_player",
                     )
@@ -357,7 +337,7 @@ fun NtmifyApp(
                       },
                       iconRes = R.drawable.ic_queue_music,
                       label = stringResource(R.string.nav_playlists),
-                      onMoveRight = onDpadRightFromTopRail,
+                      onMoveRight = onDpadRightFromRail,
                       focusRequester = navPlaylistsFocusRequester,
                       testTag = "nav_playlists",
                     )
@@ -374,7 +354,7 @@ fun NtmifyApp(
                       },
                       iconRes = R.drawable.ic_folder_open,
                       label = stringResource(R.string.nav_nas),
-                      onMoveRight = onDpadRightFromTopRail,
+                      onMoveRight = onDpadRightFromRail,
                       focusRequester = navNasFocusRequester,
                       testTag = "nav_nas",
                     )
@@ -409,7 +389,7 @@ fun NtmifyApp(
                         modifier =
                           Modifier.onPreviewKeyEvent { ev ->
                               if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionRight) {
-                                onDpadRightFromBottomRail()
+                                onDpadRightFromRail()
                               } else false
                             }
                             .tvFocusRing(RoundedCornerShape(24.dp))
@@ -428,7 +408,7 @@ fun NtmifyApp(
                         modifier =
                           Modifier.onPreviewKeyEvent { ev ->
                               if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionRight) {
-                                onDpadRightFromBottomRail()
+                                onDpadRightFromRail()
                               } else false
                             }
                             .tvFocusRing(RoundedCornerShape(24.dp))
@@ -441,7 +421,7 @@ fun NtmifyApp(
                       }
                       Text(
                         text = "v${BuildConfig.VERSION_NAME}",
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, lineHeight = 11.sp),
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 13.5.sp, lineHeight = 16.sp),
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
                         textAlign = TextAlign.Center,
                         modifier = Modifier.padding(top = 4.dp).testTag("app_version_label"),
@@ -457,14 +437,22 @@ fun NtmifyApp(
                   nasState = nasState,
                   playbackProgress = playbackProgress,
                   currentLyrics = currentLyrics,
+                  events = events,
                   viewModel = viewModel,
                   filterFocusRequester = filterFocusRequester,
                   playPauseFocusRequester = playPauseFocusRequester,
+                  repeatFocusRequester = repeatFocusRequester,
                   focusNowPlayingTrigger = focusNowPlayingTrigger,
                   focusPlayPauseTrigger = focusPlayPauseTrigger,
                   focusFirstPlaylistTrigger = focusFirstPlaylistTrigger,
                   focusFirstFileTrigger = focusFirstFileTrigger,
                   onRequestFocusNowPlaying = { focusNowPlayingTrigger++ },
+                  onMoveLeftToPlayerRail = {
+                    runCatching { navPlayerFocusRequester.requestFocus() }.isSuccess
+                  },
+                  onMoveLeftToPlaylistsRail = {
+                    runCatching { navPlaylistsFocusRequester.requestFocus() }.isSuccess
+                  },
                   onMoveLeftToFilesRail = {
                     runCatching { navNasFocusRequester.requestFocus() }.isSuccess
                   },
@@ -565,7 +553,7 @@ fun NtmifyApp(
               }
               Text(
                 text = "v${BuildConfig.VERSION_NAME}",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.5.sp, lineHeight = 10.sp),
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 7.5.sp, lineHeight = 9.sp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
                 maxLines = 1,
                 modifier =
@@ -574,7 +562,7 @@ fun NtmifyApp(
                       if (uiState.isFullscreen) Modifier
                       else Modifier.windowInsetsPadding(WindowInsets.navigationBars)
                     )
-                    .padding(start = 8.dp, bottom = 2.dp)
+                    .padding(start = 13.dp, bottom = 6.dp)
                     .testTag("app_version_label"),
               )
             }
@@ -641,6 +629,7 @@ fun NtmifyApp(
               nasState = nasState,
               playbackProgress = playbackProgress,
               currentLyrics = currentLyrics,
+              events = events,
               viewModel = viewModel,
               filterFocusRequester = filterFocusRequester,
               playPauseFocusRequester = playPauseFocusRequester,
@@ -809,14 +798,18 @@ private fun DestinationContent(
   nasState: NasBrowserState,
   playbackProgress: StateFlow<PlaybackProgress>,
   currentLyrics: StateFlow<ParsedLyrics>,
+  events: SharedFlow<UiEvent>,
   viewModel: NtmifyViewModel,
   filterFocusRequester: FocusRequester? = null,
   playPauseFocusRequester: FocusRequester? = null,
+  repeatFocusRequester: FocusRequester? = null,
   focusNowPlayingTrigger: Int = 0,
   focusPlayPauseTrigger: Int = 0,
   focusFirstPlaylistTrigger: Int = 0,
   focusFirstFileTrigger: Int = 0,
   onRequestFocusNowPlaying: () -> Unit = {},
+  onMoveLeftToPlayerRail: () -> Boolean = { false },
+  onMoveLeftToPlaylistsRail: () -> Boolean = { false },
   onMoveLeftToFilesRail: () -> Boolean = { false },
   modifier: Modifier = Modifier,
 ) {
@@ -826,6 +819,7 @@ private fun DestinationContent(
         uiState = uiState,
         progressFlow = playbackProgress,
         lyricsFlow = currentLyrics,
+        events = events,
         onSelectPlaylist = { viewModel.selectPlaylist(it, autoPlay = true) },
         onPlayTrack = viewModel::playTrack,
         onTogglePlayPause = viewModel::togglePlayPause,
@@ -843,9 +837,11 @@ private fun DestinationContent(
         onBrowseNasClick = { viewModel.setDestination(AppDestination.NAS) },
         filterFocusRequester = filterFocusRequester,
         playPauseFocusRequester = playPauseFocusRequester,
+        repeatFocusRequester = repeatFocusRequester,
         focusNowPlayingTrigger = focusNowPlayingTrigger,
         focusPlayPauseTrigger = focusPlayPauseTrigger,
         onRequestFocusNowPlaying = onRequestFocusNowPlaying,
+        onMoveLeftToRail = onMoveLeftToPlayerRail,
         modifier = modifier,
       )
 
@@ -854,6 +850,7 @@ private fun DestinationContent(
         playlists = uiState.playlists,
         activePlaylistId = uiState.activePlaylist?.id,
         busyPlaylistActions = uiState.busyPlaylistActions,
+        events = events,
         onSelectPlaylist = { viewModel.selectPlaylist(it, autoPlay = true) },
         onManageFolders = viewModel::openPlaylistFoldersInNas,
         onRescanPlaylist = viewModel::rescanPlaylist,
@@ -863,6 +860,7 @@ private fun DestinationContent(
         onDeletePlaylist = viewModel::deletePlaylist,
         onBrowseNasClick = { viewModel.setDestination(AppDestination.NAS) },
         focusFirstPlaylistTrigger = focusFirstPlaylistTrigger,
+        onMoveLeftToRail = onMoveLeftToPlaylistsRail,
         modifier = modifier,
       )
 

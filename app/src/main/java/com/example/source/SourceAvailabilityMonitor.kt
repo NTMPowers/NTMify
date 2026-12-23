@@ -77,9 +77,17 @@ class SourceAvailabilityMonitor(
 
   @Volatile private var started = false
   private var monitorJob: Job? = null
+  private var registerProbeJob: Job? = null
+  private val recheckJobs = ConcurrentHashMap<String, Job>()
+  @Volatile private var lastNetworkCapSignature: String? = null
+  @Volatile private var lastCapRecheckAtMs: Long = 0L
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   private var mediaReceiver: BroadcastReceiver? = null
   private var usbReceiver: BroadcastReceiver? = null
+
+  private companion object {
+    const val CAPABILITIES_RECHECK_COOLDOWN_MS = 15_000L
+  }
 
   fun start() {
     if (started) return
@@ -113,14 +121,16 @@ class SourceAvailabilityMonitor(
     publishUnavailableSet()
 
     // Perform an asynchronous off-main-thread health check for newly registered USB/SMB sources
-    scope.launch {
-      activeKeys.forEach { key ->
-        val src = registeredSources[key] ?: return@forEach
-        if (src.sourceType != SourceType.LOCAL) {
-          checkSourceNow(src, resetBackoffOnRestore = true)
+    registerProbeJob?.cancel()
+    registerProbeJob =
+      scope.launch {
+        activeKeys.forEach { key ->
+          val src = registeredSources[key] ?: return@forEach
+          if (src.sourceType != SourceType.LOCAL) {
+            checkSourceNow(src, resetBackoffOnRestore = true)
+          }
         }
       }
-    }
   }
 
   fun isSourceAvailable(key: String): Boolean = statusByKey[key]?.isAvailable ?: true
@@ -164,17 +174,22 @@ class SourceAvailabilityMonitor(
 
   /** Resets backoff and immediately re-probes sources matching [filterType] on a background thread. */
   fun triggerImmediateRecheck(filterType: SourceType? = null) {
-    scope.launch {
-      registeredSources.values
-        .filter { filterType == null || it.sourceType == filterType }
-        .forEach { src ->
-          val prev = statusByKey[src.key]
-          if (prev != null && !prev.isAvailable) {
-            statusByKey[src.key] = prev.copy(nextRetryAtMs = 0L, consecutiveFailures = 0)
+    val jobKey = filterType?.name ?: "ALL"
+    if (recheckJobs[jobKey]?.isActive == true) return
+    val job =
+      scope.launch {
+        registeredSources.values
+          .filter { filterType == null || it.sourceType == filterType }
+          .forEach { src ->
+            val prev = statusByKey[src.key]
+            if (prev != null && !prev.isAvailable) {
+              statusByKey[src.key] = prev.copy(nextRetryAtMs = 0L, consecutiveFailures = 0)
+            }
+            checkSourceNow(src, resetBackoffOnRestore = true)
           }
-          checkSourceNow(src, resetBackoffOnRestore = true)
-        }
-    }
+      }
+    recheckJobs[jobKey] = job
+    job.invokeOnCompletion { recheckJobs.remove(jobKey, job) }
   }
 
   private suspend fun checkSourceNow(source: MonitoredSource, resetBackoffOnRestore: Boolean) {
@@ -244,20 +259,28 @@ class SourceAvailabilityMonitor(
     val callback =
       object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
+          lastCapRecheckAtMs = clockMs()
           triggerImmediateRecheck(filterType = SourceType.SMB)
         }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-          if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ||
-            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
-            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-          ) {
-            triggerImmediateRecheck(filterType = SourceType.SMB)
+          val validated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+          val wifi = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+          val eth = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+          val vpn = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+          if (!(validated || wifi || eth || vpn)) return
+          val sig = "$network|v=$validated|w=$wifi|e=$eth|p=$vpn"
+          val now = clockMs()
+          if (sig == lastNetworkCapSignature && now - lastCapRecheckAtMs < CAPABILITIES_RECHECK_COOLDOWN_MS) {
+            return
           }
+          lastNetworkCapSignature = sig
+          lastCapRecheckAtMs = now
+          triggerImmediateRecheck(filterType = SourceType.SMB)
         }
 
         override fun onLost(network: Network) {
+          lastNetworkCapSignature = null
           // Only re-check SMB sources — local and USB playback must NEVER be interrupted!
           triggerImmediateRecheck(filterType = SourceType.SMB)
         }
@@ -335,6 +358,11 @@ class SourceAvailabilityMonitor(
     started = false
     monitorJob?.cancel()
     monitorJob = null
+    registerProbeJob?.cancel()
+    registerProbeJob = null
+    recheckJobs.values.forEach { it.cancel() }
+    recheckJobs.clear()
+    lastNetworkCapSignature = null
     val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     networkCallback?.let { runCatching { cm?.unregisterNetworkCallback(it) } }
     networkCallback = null

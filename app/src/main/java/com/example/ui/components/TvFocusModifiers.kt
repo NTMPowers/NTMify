@@ -4,7 +4,8 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import androidx.compose.foundation.border
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -14,8 +15,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -48,21 +56,50 @@ fun rememberIsTelevision(): Boolean {
 }
 
 /**
- * Adds a clearly visible focus outline when navigated with a D-pad / TV remote or keyboard.
- * Leaves touch UI visually clean when unfocused.
+ * Adds a subtle translucent surface highlight when navigated with a D-pad / TV remote or keyboard.
+ * Leaves touch UI completely clean when unfocused and avoids jarring colored border rings.
+ * Set [highContrast] on saturated filled primary buttons (like Play/Pause) so focus remains easy
+ * to spot without introducing a clashing accent color.
  */
 fun Modifier.tvFocusRing(
   shape: Shape = RoundedCornerShape(12.dp),
-  strokeWidth: Dp = 1.25.dp,
+  @Suppress("UNUSED_PARAMETER") strokeWidth: Dp = 1.25.dp,
+  highContrast: Boolean = false,
 ): Modifier = composed {
   var isFocused by remember { mutableStateOf(false) }
   val isTv = rememberIsTelevision()
-  val effectiveStroke = if (isTv) maxOf(strokeWidth, 1.5.dp) else strokeWidth
-  val borderColor = MaterialTheme.colorScheme.primary
+  val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+  val highlightColor =
+    if (isDark) {
+      Color.White.copy(alpha = if (highContrast) 0.18f else if (isTv) 0.12f else 0.10f)
+    } else {
+      Color.Black.copy(alpha = if (highContrast) 0.14f else if (isTv) 0.09f else 0.07f)
+    }
+  val haloColor = MaterialTheme.colorScheme.onSurface.copy(alpha = if (isDark) 0.62f else 0.48f)
+  val focusScale by
+    animateFloatAsState(
+      targetValue = if (isFocused && highContrast) 1.07f else 1.0f,
+      animationSpec = tween(durationMillis = 120),
+      label = "tv_focus_scale",
+    )
   this
     .onFocusChanged { isFocused = it.isFocused }
-    .then(
-      if (isFocused) Modifier.border(width = effectiveStroke, color = borderColor, shape = shape)
-      else Modifier
-    )
+    .graphicsLayer {
+      scaleX = focusScale
+      scaleY = focusScale
+    }
+    .drawWithContent {
+      drawContent()
+      if (isFocused) {
+        val outline = shape.createOutline(size, layoutDirection, this)
+        drawOutline(outline = outline, color = highlightColor)
+        if (highContrast) {
+          val outerScaleX = if (size.width > 0f) (size.width + 10.dp.toPx()) / size.width else 1f
+          val outerScaleY = if (size.height > 0f) (size.height + 10.dp.toPx()) / size.height else 1f
+          scale(scaleX = outerScaleX, scaleY = outerScaleY) {
+            drawOutline(outline = outline, color = haloColor, style = Stroke(width = 2.dp.toPx()))
+          }
+        }
+      }
+    }
 }
