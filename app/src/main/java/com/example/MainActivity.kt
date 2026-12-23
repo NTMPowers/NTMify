@@ -314,8 +314,8 @@ class MainActivity : ComponentActivity() {
     if (keyCode == KeyEvent.KEYCODE_MENU) {
       val vm = activeViewModel
       val dest = vm?.currentDestination
-      if (vm != null && (dest == AppDestination.PLAYER || dest == AppDestination.PLAYLISTS)) {
-        if (dest == AppDestination.PLAYLISTS) {
+      if (vm != null && (dest == AppDestination.PLAYER || dest == AppDestination.PLAYLISTS || dest == AppDestination.NAS)) {
+        if (dest == AppDestination.PLAYLISTS || dest == AppDestination.NAS) {
           if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
             vm.onRemoteMenuTap()
           }

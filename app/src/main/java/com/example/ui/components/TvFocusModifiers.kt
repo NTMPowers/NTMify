@@ -67,8 +67,10 @@ fun Modifier.tvFocusRing(
   shape: Shape = RoundedCornerShape(12.dp),
   @Suppress("UNUSED_PARAMETER") strokeWidth: Dp = 1.25.dp,
   highContrast: Boolean = false,
+  forceFocused: Boolean = false,
 ): Modifier = composed {
   var isFocused by remember { mutableStateOf(false) }
+  val effectivelyFocused = isFocused || forceFocused
   val isTv = rememberIsTelevision()
   val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
   val highlightColor =
@@ -80,7 +82,7 @@ fun Modifier.tvFocusRing(
   val haloColor = MaterialTheme.colorScheme.onSurface.copy(alpha = if (isDark) 0.62f else 0.48f)
   val focusScale by
     animateFloatAsState(
-      targetValue = if (isFocused && highContrast) 1.07f else 1.0f,
+      targetValue = if (effectivelyFocused && highContrast) 1.07f else 1.0f,
       animationSpec = tween(durationMillis = 120),
       label = "tv_focus_scale",
     )
@@ -92,7 +94,7 @@ fun Modifier.tvFocusRing(
     }
     .drawWithContent {
       drawContent()
-      if (isFocused) {
+      if (effectivelyFocused) {
         val outline = shape.createOutline(size, layoutDirection, this)
         drawOutline(outline = outline, color = highlightColor)
         if (highContrast) {

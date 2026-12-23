@@ -764,4 +764,142 @@ class ExampleRobolectricTest {
       listBounds.top < 240f,
     )
   }
+
+  @OptIn(ExperimentalTestApi::class)
+  @Test
+  fun `tv queue dpad step and Enter plays every consecutive song`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val pm = org.robolectric.Shadows.shadowOf(context.packageManager)
+    pm.setSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK, true)
+
+    val tracks =
+      (1..40).map { i ->
+        TrackEntity(
+          id = i.toLong(),
+          playlistId = 1L,
+          smbUri = "file:///storage/emulated/0/Music/track$i.flac",
+          host = "primary",
+          port = 0,
+          shareName = "Internal storage",
+          relativePath = "Music/track$i.flac",
+          fileName = "track$i.flac",
+          title = "Song $i",
+          artist = "Artist $i",
+          album = "Album",
+          hasTagTitle = true,
+          hasTagArtist = true,
+          durationMs = 180_000L,
+          fileSizeBytes = 10_000_000L,
+          artworkPath = null,
+          originalOrder = i,
+          playOrder = i,
+          sourceType = SourceType.LOCAL.name,
+          sourceId = "primary",
+        )
+      }
+    val playedIds = mutableListOf<Long>()
+    val currentIdState = androidx.compose.runtime.mutableStateOf(1L)
+
+    composeTestRule.setContent {
+      val curId = currentIdState.value
+      val uiState =
+        NtmifyUiState(
+          playlists =
+            listOf(
+              PlaylistSummary(
+                id = 1L,
+                name = "Mix",
+                sourceLabel = "Local",
+                isRandomMode = true,
+                createdAt = 0L,
+                trackCount = tracks.size,
+              )
+            ),
+          activePlaylist = PlaylistEntity(id = 1L, name = "Mix", sourceLabel = "Local", isRandomMode = true),
+          queueTracks = tracks,
+          filteredQueueTracks = tracks,
+          currentTrack = tracks.firstOrNull { it.id == curId },
+          playback = PlaybackState(isConnected = true, isPlaying = true, currentTrackId = curId),
+          isReady = true,
+        )
+      NtmifyTheme(darkTheme = true) {
+        PlayerAndQueuePane(
+          uiState = uiState,
+          progressFlow = MutableStateFlow(PlaybackProgress(positionMs = 10_000L, durationMs = 180_000L)),
+          lyricsFlow = MutableStateFlow(ParsedLyrics(emptyList(), isSynced = false)),
+          onSelectPlaylist = {},
+          onPlayTrack = { track ->
+            playedIds.add(track.id)
+            currentIdState.value = track.id
+          },
+          onTogglePlayPause = {},
+          onSkipNext = {},
+          onSkipPrevious = {},
+          onSeekTo = {},
+          onRerandomize = {},
+          onToggleRandomMode = {},
+          onCycleRepeat = {},
+          onRemoveTrack = {},
+          onRemoveCurrentTrack = {},
+          onSearchQueryChange = {},
+          onCommitSearchFilter = {},
+          onClearSearchFilter = {},
+          onBrowseNasClick = {},
+        )
+      }
+    }
+
+    composeTestRule.onNodeWithTag("queue_track_row_1").requestFocus()
+    composeTestRule.waitForIdle()
+
+    val log = StringBuilder()
+    val expected = mutableListOf<Long>()
+    for (id in 2L..7L) {
+      expected.add(id)
+      composeTestRule.onNode(androidx.compose.ui.test.isFocused()).performKeyInput {
+        pressKey(Key.DirectionDown)
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.mainClock.advanceTimeBy(100L)
+      composeTestRule.waitForIdle()
+      val focusedNodes =
+        composeTestRule.onAllNodes(androidx.compose.ui.test.isFocused()).fetchSemanticsNodes()
+      val focusedTag =
+        focusedNodes.firstOrNull()?.config?.getOrElse(androidx.compose.ui.semantics.SemanticsProperties.TestTag) { "<no-tag>" }
+          ?: "<none>"
+      log.append("down step=$id focused=$focusedTag; ")
+      assertEquals("Expected focus to land on row $id.\n$log", "queue_track_row_$id", focusedTag)
+      val enterKey = if (id % 2L == 0L) Key.DirectionCenter else Key.Enter
+      composeTestRule.onNode(androidx.compose.ui.test.isFocused()).performKeyInput {
+        pressKey(enterKey)
+      }
+      composeTestRule.waitForIdle()
+      log.append("played=$playedIds\n")
+    }
+
+    // Step back UP across rows 6..4 and press Enter/OK on every song
+    for (id in 6L downTo 4L) {
+      expected.add(id)
+      composeTestRule.onNode(androidx.compose.ui.test.isFocused()).performKeyInput {
+        pressKey(Key.DirectionUp)
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.mainClock.advanceTimeBy(100L)
+      composeTestRule.waitForIdle()
+      val focusedNodes =
+        composeTestRule.onAllNodes(androidx.compose.ui.test.isFocused()).fetchSemanticsNodes()
+      val focusedTag =
+        focusedNodes.firstOrNull()?.config?.getOrElse(androidx.compose.ui.semantics.SemanticsProperties.TestTag) { "<no-tag>" }
+          ?: "<none>"
+      log.append("up step=$id focused=$focusedTag; ")
+      assertEquals("Expected focus to land on row $id.\n$log", "queue_track_row_$id", focusedTag)
+      composeTestRule.onNode(androidx.compose.ui.test.isFocused()).performKeyInput {
+        pressKey(Key.DirectionCenter)
+      }
+      composeTestRule.waitForIdle()
+      log.append("played=$playedIds\n")
+    }
+
+    assertEquals("Expected every song to start via D-pad Enter/OK.\n$log", expected, playedIds)
+  }
 }

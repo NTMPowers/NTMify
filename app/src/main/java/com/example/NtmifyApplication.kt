@@ -6,6 +6,7 @@ import com.example.data.PlaylistRepository
 import com.example.data.UserPreferencesRepository
 import com.example.playback.PlaybackController
 import com.example.playback.PlaybackQueueCoordinator
+import com.example.smb.CredentialCipher
 import com.example.smb.SmbCredentials
 import com.example.smb.SmbRepository
 import com.example.smb.ZeroConfigDiscovery
@@ -45,11 +46,18 @@ class NtmifyApplication : Application() {
         if (host.fallbackHost.isNotBlank()) {
           smbRepository.registerHostFallback(host.hostAddress, host.fallbackHost)
         }
+        val plainPassword = CredentialCipher.decrypt(host.password)
+        if (host.password.isNotEmpty() && !CredentialCipher.isEncrypted(host.password)) {
+          val encrypted = CredentialCipher.encrypt(host.password)
+          if (encrypted.isNotEmpty()) {
+            playlistRepository.upsertSavedHost(host.copy(password = encrypted))
+          }
+        }
         smbRepository.setCredentials(
           host.hostAddress,
           SmbCredentials(
             username = host.username,
-            password = host.password,
+            password = plainPassword,
             useGuest = host.useGuest,
           ),
         )

@@ -174,6 +174,9 @@ interface PlaylistDao {
 
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsertSavedHost(host: SavedHostEntity)
+
+  @Query("DELETE FROM saved_hosts WHERE hostAddress = :hostAddress")
+  suspend fun deleteSavedHost(hostAddress: String)
 }
 
 @Database(

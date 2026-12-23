@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
@@ -34,6 +35,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Close
@@ -63,6 +66,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -87,14 +91,21 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.data.PlaylistSummary
+import com.example.data.SavedHostEntity
 import com.example.data.SourceType
 import com.example.smb.FolderScanTarget
 import com.example.smb.SmbDirectoryItem
 import com.example.source.StorageVolumeInfo
 import com.example.ui.NasBrowserState
+import com.example.ui.UiEvent
 import com.example.ui.components.rememberIsTelevision
 import com.example.ui.components.subtleOutlinedTextFieldColors
 import com.example.ui.components.tvFocusRing
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.launch
 
 private suspend fun requestFocusAcrossFrames(
   maxFrames: Int = 8,
@@ -107,6 +118,17 @@ private suspend fun requestFocusAcrossFrames(
   return false
 }
 
+private data class EditingHostTarget(
+  val originalHostAddress: String?,
+  val hostAddress: String,
+  val displayName: String,
+  val port: Int,
+  val useGuest: Boolean,
+  val username: String,
+  val password: String,
+  val fallbackHost: String,
+)
+
 @Composable
 fun NasBrowserPane(
   nasState: NasBrowserState,
@@ -114,6 +136,8 @@ fun NasBrowserPane(
   suggestedPlaylistName: String,
   currentFolderKey: String?,
   buildEntryKey: (SmbDirectoryItem) -> String,
+  events: SharedFlow<UiEvent> = remember { MutableSharedFlow() },
+  decryptHostPassword: (SavedHostEntity) -> String = { it.password },
   onSelectSourceTab: (SourceType) -> Unit,
   onRefreshVolumes: () -> Unit,
   onOpenVolume: (StorageVolumeInfo) -> Unit,
@@ -122,6 +146,10 @@ fun NasBrowserPane(
   onRescanLan: () -> Unit,
   onPickLanDevice: () -> Unit = {},
   onConnectHost: (host: String, displayName: String, port: Int, useGuest: Boolean, user: String, pass: String, fallbackHost: String) -> Unit,
+  onSaveHostConfig: (originalHostAddress: String?, host: String, displayName: String, port: Int, useGuest: Boolean, user: String, pass: String, fallbackHost: String) -> Unit = { _, _, _, _, _, _, _, _ -> },
+  onDeleteSavedHost: (String) -> Unit = {},
+  onSubmitAuthPrompt: (host: String, displayName: String, port: Int, useGuest: Boolean, user: String, pass: String, fallbackHost: String) -> Unit = { _, _, _, _, _, _, _ -> },
+  onDismissAuthPrompt: () -> Unit = {},
   onOpenShare: (String) -> Unit,
   onOpenFolder: (String) -> Unit,
   onNavigateToBreadcrumb: (Int) -> Unit,
@@ -162,6 +190,35 @@ fun NasBrowserPane(
   var lastHandledFileTrigger by remember { mutableStateOf(0) }
   var showManualConnectDialog by remember { mutableStateOf(false) }
   var showCreatePlaylistDialog by remember { mutableStateOf(false) }
+  var editingHostTarget by remember { mutableStateOf<EditingHostTarget?>(null) }
+  var deletingSavedHost by remember { mutableStateOf<SavedHostEntity?>(null) }
+  var activeHostCardKey by remember { mutableStateOf<String?>(null) }
+  var focusedHostCardKey by remember { mutableStateOf<String?>(null) }
+
+  val hasOpenDialog =
+    showManualConnectDialog ||
+      showCreatePlaylistDialog ||
+      editingHostTarget != null ||
+      deletingSavedHost != null ||
+      nasState.authPrompt != null
+
+  LaunchedEffect(events, isTv, hasOpenDialog, nasState.selectedHost, nasState.activeSourceTab) {
+    events.collect { event ->
+      if (
+        event is UiEvent.RemoteMenuTap &&
+          isTv &&
+          !hasOpenDialog &&
+          nasState.selectedHost == null &&
+          nasState.activeSourceTab == SourceType.SMB
+      ) {
+        if (activeHostCardKey != null) {
+          activeHostCardKey = null
+        } else {
+          focusedHostCardKey?.let { key -> activeHostCardKey = key }
+        }
+      }
+    }
+  }
 
   // Parks TV focus synchronously on an invisible, always-mounted node inside NasBrowserPane
   // right before any async transition so Compose never drops focus onto the Files rail button
@@ -364,6 +421,10 @@ fun NasBrowserPane(
         runCatching { cancelScanFocusRequester.requestFocus() }.isSuccess
       }
     }
+  }
+
+  BackHandler(enabled = activeHostCardKey != null && !isInsideSource) {
+    activeHostCardKey = null
   }
 
   BackHandler(enabled = isInsideSource) {
@@ -949,6 +1010,9 @@ fun NasBrowserPane(
             }
             HostDiscoveryList(
               nasState = nasState,
+              isTv = isTv,
+              activeCardKey = activeHostCardKey,
+              decryptHostPassword = decryptHostPassword,
               firstHostFocusRequester = firstHostFocusRequester,
               moveLeftEdgeModifier = moveLeftEdgeModifier,
               onMoveUpFromFirstHost = {
@@ -956,7 +1020,25 @@ fun NasBrowserPane(
                 else runCatching { tabSharesFocusRequester.requestFocus() }.isSuccess
               },
               onSelectHost = { host, name, port, guest, user, pass, fallback ->
+                activeHostCardKey = null
                 parkFocusAndRun { onConnectHost(host, name, port, guest, user, pass, fallback) }
+              },
+              onEditHost = { target ->
+                activeHostCardKey = null
+                editingHostTarget = target
+              },
+              onDeleteHost = { saved ->
+                activeHostCardKey = null
+                deletingSavedHost = saved
+              },
+              onEnterCardMode = { key -> activeHostCardKey = key },
+              onExitCardMode = { activeHostCardKey = null },
+              onCardFocusChange = { key, focused ->
+                if (focused) {
+                  focusedHostCardKey = key
+                } else if (focusedHostCardKey == key) {
+                  focusedHostCardKey = null
+                }
               },
             )
           }
@@ -1252,11 +1334,103 @@ fun NasBrowserPane(
   }
 
   if (showManualConnectDialog) {
-    ManualHostDialog(
+    HostAuthDialog(
+      title = "Connect to file share",
+      confirmLabel = "Connect",
+      initialHost = "",
+      initialDisplayName = "",
+      initialPort = 445,
+      initialUseGuest = true,
+      initialUsername = "",
+      initialPassword = "",
+      showDisplayNameField = false,
+      showConnectionFields = true,
+      helperMessage = "Tries guest access first, and asks for a username and password if required.",
       onDismiss = { showManualConnectDialog = false },
-      onConnect = { host, port, useGuest, user, pass ->
+      onConfirm = { host, displayName, port, useGuest, user, pass ->
         showManualConnectDialog = false
-        onConnectHost(host, host, port, useGuest, user, pass, "")
+        onConnectHost(host, displayName.ifBlank { host }, port, useGuest, user, pass, "")
+      },
+    )
+  }
+
+  editingHostTarget?.let { target ->
+    HostAuthDialog(
+      title = "Edit file share",
+      confirmLabel = "Save",
+      initialHost = target.hostAddress,
+      initialDisplayName = target.displayName,
+      initialPort = target.port,
+      initialUseGuest = target.useGuest,
+      initialUsername = target.username,
+      initialPassword = target.password,
+      showDisplayNameField = true,
+      showConnectionFields = true,
+      helperMessage = null,
+      onDismiss = { editingHostTarget = null },
+      onConfirm = { host, displayName, port, useGuest, user, pass ->
+        editingHostTarget = null
+        onSaveHostConfig(
+          target.originalHostAddress,
+          host,
+          displayName.ifBlank { host },
+          port,
+          useGuest,
+          user,
+          pass,
+          target.fallbackHost,
+        )
+      },
+    )
+  }
+
+  nasState.authPrompt?.let { prompt ->
+    HostAuthDialog(
+      title = "Sign in to ${prompt.displayName}",
+      confirmLabel = "Connect",
+      initialHost = prompt.hostAddress,
+      initialDisplayName = prompt.displayName,
+      initialPort = prompt.port,
+      initialUseGuest = prompt.useGuest,
+      initialUsername = prompt.username,
+      initialPassword = prompt.password,
+      showDisplayNameField = false,
+      showConnectionFields = false,
+      helperMessage = prompt.message,
+      onDismiss = onDismissAuthPrompt,
+      onConfirm = { host, displayName, port, useGuest, user, pass ->
+        onSubmitAuthPrompt(host, displayName, port, useGuest, user, pass, prompt.fallbackHost)
+      },
+    )
+  }
+
+  deletingSavedHost?.let { target ->
+    AlertDialog(
+      onDismissRequest = { deletingSavedHost = null },
+      title = { Text("Remove file share?") },
+      text = {
+        Text(
+          "Remove \"${target.displayName}\" (${target.hostAddress}) and its saved credentials from this device?"
+        )
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            deletingSavedHost = null
+            onDeleteSavedHost(target.hostAddress)
+          },
+          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
+        ) {
+          Text("Remove", color = MaterialTheme.colorScheme.error)
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = { deletingSavedHost = null },
+          modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
+        ) {
+          Text("Cancel")
+        }
       },
     )
   }
@@ -1707,10 +1881,18 @@ private fun TargetPlaylistActionBar(
 @Composable
 private fun HostDiscoveryList(
   nasState: NasBrowserState,
+  isTv: Boolean,
+  activeCardKey: String?,
+  decryptHostPassword: (SavedHostEntity) -> String,
   firstHostFocusRequester: FocusRequester,
   moveLeftEdgeModifier: Modifier,
   onMoveUpFromFirstHost: () -> Boolean,
   onSelectHost: (host: String, displayName: String, port: Int, useGuest: Boolean, user: String, pass: String, fallbackHost: String) -> Unit,
+  onEditHost: (EditingHostTarget) -> Unit,
+  onDeleteHost: (SavedHostEntity) -> Unit,
+  onEnterCardMode: (String) -> Unit,
+  onExitCardMode: () -> Unit,
+  onCardFocusChange: (String, Boolean) -> Unit,
 ) {
   LazyColumn(
     contentPadding = PaddingValues(vertical = 8.dp),
@@ -1730,24 +1912,72 @@ private fun HostDiscoveryList(
         nasState.discoveredHosts,
         key = { _, it -> "mdns_${it.serviceName}_${it.hostAddress}" },
       ) { index, host ->
-        val subtitle = "${host.hostAddress}:${host.port} • Guest"
+        val cardKey = "mdns_${host.serviceName}_${host.hostAddress}"
+        val savedMatch =
+          nasState.savedHosts.firstOrNull { saved ->
+            saved.hostAddress.equals(host.hostAddress, ignoreCase = true) ||
+              (host.fallbackHost.isNotBlank() && saved.hostAddress.equals(host.fallbackHost, ignoreCase = true)) ||
+              (saved.fallbackHost.isNotBlank() && saved.fallbackHost.equals(host.hostAddress, ignoreCase = true))
+          }
+        val effectiveUseGuest = savedMatch?.useGuest ?: true
+        val effectiveUser = savedMatch?.username.orEmpty()
+        val effectivePort = savedMatch?.port ?: host.port
+        val effectiveName = savedMatch?.displayName ?: host.serviceName
+        val effectiveFallback = host.fallbackHost.ifBlank { savedMatch?.fallbackHost.orEmpty() }
+        val authLabel =
+          when {
+            effectiveUseGuest -> "Guest"
+            effectiveUser.isNotBlank() -> effectiveUser
+            else -> "Sign in"
+          }
+        val subtitle = "${host.hostAddress}:$effectivePort • $authLabel"
+        val isCardEditMode = isTv && activeCardKey == cardKey
         HostRowCard(
-          title = host.serviceName,
+          title = effectiveName,
           subtitle = subtitle,
+          isTv = isTv,
+          isCardEditMode = isCardEditMode,
+          canDelete = savedMatch != null,
           onClick = {
-            onSelectHost(host.hostAddress, host.serviceName, host.port, true, "", "", host.fallbackHost)
+            onSelectHost(
+              host.hostAddress,
+              effectiveName,
+              effectivePort,
+              effectiveUseGuest,
+              effectiveUser,
+              savedMatch?.let(decryptHostPassword).orEmpty(),
+              effectiveFallback,
+            )
           },
+          onEdit = {
+            onEditHost(
+              EditingHostTarget(
+                originalHostAddress = savedMatch?.hostAddress,
+                hostAddress = savedMatch?.hostAddress ?: host.hostAddress,
+                displayName = effectiveName,
+                port = effectivePort,
+                useGuest = effectiveUseGuest,
+                username = effectiveUser,
+                password = savedMatch?.let(decryptHostPassword).orEmpty(),
+                fallbackHost = effectiveFallback,
+              )
+            )
+          },
+          onDelete = savedMatch?.let { saved -> { onDeleteHost(saved) } },
+          onEnterCardMode = { onEnterCardMode(cardKey) },
+          onExitCardMode = onExitCardMode,
+          onCardFocusChange = { focused -> onCardFocusChange(cardKey, focused) },
+          onMoveLeftFromCard = moveLeftEdgeModifier,
           modifier =
-            Modifier.then(moveLeftEdgeModifier).then(
-              if (index == 0) {
-                Modifier.focusRequester(firstHostFocusRequester)
-                  .onPreviewKeyEvent { ev ->
-                    if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
-                      onMoveUpFromFirstHost()
-                    } else false
-                  }
-              } else Modifier
-            ),
+            if (index == 0) {
+              Modifier.focusRequester(firstHostFocusRequester)
+                .onPreviewKeyEvent { ev ->
+                  if (!isCardEditMode && ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
+                    onMoveUpFromFirstHost()
+                  } else false
+                }
+            } else Modifier,
+          testTagPrefix = "discovered_host_${host.hostAddress}",
         )
       }
     } else {
@@ -1787,12 +2017,22 @@ private fun HostDiscoveryList(
         nasState.savedHosts,
         key = { _, it -> "saved_${it.hostAddress}" },
       ) { index, saved ->
-        val subtitle =
-          "${saved.hostAddress}:${saved.port} • ${if (saved.useGuest) "Guest" else saved.username}"
+        val cardKey = "saved_${saved.hostAddress}"
+        val authLabel =
+          when {
+            saved.useGuest -> "Guest"
+            saved.username.isNotBlank() -> saved.username
+            else -> "Sign in"
+          }
+        val subtitle = "${saved.hostAddress}:${saved.port} • $authLabel"
         val isFirstSelectableHost = nasState.discoveredHosts.isEmpty() && index == 0
+        val isCardEditMode = isTv && activeCardKey == cardKey
         HostRowCard(
           title = saved.displayName,
           subtitle = subtitle,
+          isTv = isTv,
+          isCardEditMode = isCardEditMode,
+          canDelete = true,
           onClick = {
             onSelectHost(
               saved.hostAddress,
@@ -1800,21 +2040,39 @@ private fun HostDiscoveryList(
               saved.port,
               saved.useGuest,
               saved.username,
-              saved.password,
+              decryptHostPassword(saved),
               saved.fallbackHost,
             )
           },
+          onEdit = {
+            onEditHost(
+              EditingHostTarget(
+                originalHostAddress = saved.hostAddress,
+                hostAddress = saved.hostAddress,
+                displayName = saved.displayName,
+                port = saved.port,
+                useGuest = saved.useGuest,
+                username = saved.username,
+                password = decryptHostPassword(saved),
+                fallbackHost = saved.fallbackHost,
+              )
+            )
+          },
+          onDelete = { onDeleteHost(saved) },
+          onEnterCardMode = { onEnterCardMode(cardKey) },
+          onExitCardMode = onExitCardMode,
+          onCardFocusChange = { focused -> onCardFocusChange(cardKey, focused) },
+          onMoveLeftFromCard = moveLeftEdgeModifier,
           modifier =
-            Modifier.then(moveLeftEdgeModifier).then(
-              if (isFirstSelectableHost) {
-                Modifier.focusRequester(firstHostFocusRequester)
-                  .onPreviewKeyEvent { ev ->
-                    if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
-                      onMoveUpFromFirstHost()
-                    } else false
-                  }
-              } else Modifier
-            ),
+            if (isFirstSelectableHost) {
+              Modifier.focusRequester(firstHostFocusRequester)
+                .onPreviewKeyEvent { ev ->
+                  if (!isCardEditMode && ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
+                    onMoveUpFromFirstHost()
+                  } else false
+                }
+            } else Modifier,
+          testTagPrefix = "saved_host_${saved.hostAddress}",
         )
       }
     }
@@ -1825,23 +2083,140 @@ private fun HostDiscoveryList(
 private fun HostRowCard(
   title: String,
   subtitle: String,
+  isTv: Boolean,
+  isCardEditMode: Boolean,
+  canDelete: Boolean,
   onClick: () -> Unit,
+  onEdit: () -> Unit,
+  onDelete: (() -> Unit)?,
+  onEnterCardMode: () -> Unit,
+  onExitCardMode: () -> Unit,
+  onCardFocusChange: (Boolean) -> Unit,
+  onMoveLeftFromCard: Modifier,
   modifier: Modifier = Modifier,
+  testTagPrefix: String = "host_card",
 ) {
+  val canFocusActions = !isTv || isCardEditMode
+  val scope = rememberCoroutineScope()
+  val cardFocusRequester = remember { FocusRequester() }
+  val editFocusRequester = remember { FocusRequester() }
+  val deleteFocusRequester = remember { FocusRequester() }
+  var isCardFocused by remember { mutableStateOf(false) }
+  var wasCardEditMode by remember { mutableStateOf(false) }
+  var isEnterHeld by remember { mutableStateOf(false) }
+  var longPressTriggered by remember { mutableStateOf(false) }
+  var swallowEnterUp by remember { mutableStateOf(false) }
+  var holdJob by remember { mutableStateOf<Job?>(null) }
+
+  LaunchedEffect(isCardEditMode) {
+    if (isCardEditMode) {
+      wasCardEditMode = true
+      delay(16L)
+      runCatching { editFocusRequester.requestFocus() }
+    } else if (wasCardEditMode) {
+      wasCardEditMode = false
+      swallowEnterUp = false
+      delay(16L)
+      runCatching { cardFocusRequester.requestFocus() }
+    }
+  }
+
+  val isEnterKey: (Key) -> Boolean = { key ->
+    key == Key.DirectionCenter || key == Key.Enter || key == Key.NumPadEnter
+  }
+  val editBorderColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
+
   Surface(
-    onClick = onClick,
+    onClick = {
+      if (!isTv) onClick()
+      else if (!isCardEditMode && !swallowEnterUp) onClick()
+    },
     shape = RoundedCornerShape(12.dp),
     color = MaterialTheme.colorScheme.surfaceContainerLow,
     modifier =
       modifier
         .fillMaxWidth()
         .heightIn(min = 60.dp)
-        .tvFocusRing(RoundedCornerShape(12.dp)),
+        .focusRequester(cardFocusRequester)
+        .onFocusChanged { state ->
+          isCardFocused = state.isFocused
+          onCardFocusChange(state.isFocused)
+          if (!state.isFocused && !state.hasFocus) {
+            holdJob?.cancel()
+            holdJob = null
+            isEnterHeld = false
+            longPressTriggered = false
+          }
+        }
+        .then(
+          if (isTv && !isCardEditMode) onMoveLeftFromCard else Modifier
+        )
+        .onPreviewKeyEvent { ev ->
+          if (!isTv) return@onPreviewKeyEvent false
+          if (isCardEditMode) {
+            if (ev.type == KeyEventType.KeyDown && ev.key == Key.Escape) {
+              onExitCardMode()
+              return@onPreviewKeyEvent true
+            }
+            if (isEnterKey(ev.key) && swallowEnterUp) {
+              if (ev.type == KeyEventType.KeyUp) {
+                swallowEnterUp = false
+                isEnterHeld = false
+                longPressTriggered = false
+              }
+              return@onPreviewKeyEvent true
+            }
+            return@onPreviewKeyEvent false
+          }
+
+          if (isCardFocused && isEnterKey(ev.key)) {
+            when (ev.type) {
+              KeyEventType.KeyDown -> {
+                if (ev.nativeKeyEvent.repeatCount == 0 && !isEnterHeld) {
+                  isEnterHeld = true
+                  longPressTriggered = false
+                  holdJob?.cancel()
+                  holdJob =
+                    scope.launch {
+                      delay(450L)
+                      if (isEnterHeld) {
+                        longPressTriggered = true
+                        swallowEnterUp = true
+                        onEnterCardMode()
+                      }
+                    }
+                }
+                true
+              }
+              KeyEventType.KeyUp -> {
+                holdJob?.cancel()
+                holdJob = null
+                val wasLong = longPressTriggered
+                isEnterHeld = false
+                longPressTriggered = false
+                if (!wasLong && !ev.nativeKeyEvent.isCanceled) {
+                  onClick()
+                }
+                true
+              }
+              else -> false
+            }
+          } else {
+            false
+          }
+        }
+        .then(
+          if (isCardEditMode) {
+            Modifier.border(width = 1.dp, color = editBorderColor, shape = RoundedCornerShape(12.dp))
+          } else Modifier
+        )
+        .tvFocusRing(RoundedCornerShape(12.dp))
+        .testTag(testTagPrefix),
   ) {
     Row(
-      modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+      modifier = Modifier.padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(14.dp),
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
       Icon(painterResource(R.drawable.ic_dns), contentDescription = null, tint = MaterialTheme.colorScheme.primary)
       Column(modifier = Modifier.weight(1f)) {
@@ -1859,43 +2234,125 @@ private fun HostRowCard(
           overflow = TextOverflow.Ellipsis,
         )
       }
-      Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null)
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        IconButton(
+          onClick = onEdit,
+          modifier =
+            Modifier.focusRequester(editFocusRequester)
+              .focusProperties { canFocus = canFocusActions }
+              .onPreviewKeyEvent { ev ->
+                if (isCardEditMode && ev.type == KeyEventType.KeyDown) {
+                  when (ev.key) {
+                    Key.DirectionLeft, Key.DirectionUp, Key.DirectionDown -> true
+                    Key.DirectionRight ->
+                      if (canDelete && onDelete != null) {
+                        runCatching { deleteFocusRequester.requestFocus() }.isSuccess
+                      } else true
+                    else -> false
+                  }
+                } else false
+              }
+              .tvFocusRing(RoundedCornerShape(24.dp))
+              .testTag("${testTagPrefix}_edit"),
+        ) {
+          Icon(Icons.Outlined.Edit, contentDescription = "Edit share settings")
+        }
+        if (canDelete && onDelete != null) {
+          IconButton(
+            onClick = onDelete,
+            modifier =
+              Modifier.focusRequester(deleteFocusRequester)
+                .focusProperties { canFocus = canFocusActions }
+                .onPreviewKeyEvent { ev ->
+                  if (isCardEditMode && ev.type == KeyEventType.KeyDown) {
+                    when (ev.key) {
+                      Key.DirectionRight, Key.DirectionUp, Key.DirectionDown -> true
+                      Key.DirectionLeft ->
+                        runCatching { editFocusRequester.requestFocus() }.isSuccess
+                      else -> false
+                    }
+                  } else false
+                }
+                .tvFocusRing(RoundedCornerShape(24.dp))
+                .testTag("${testTagPrefix}_delete"),
+          ) {
+            Icon(Icons.Outlined.Delete, contentDescription = "Remove saved share")
+          }
+        }
+        Icon(
+          Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.onSurfaceVariant,
+          modifier = Modifier.padding(end = 6.dp),
+        )
+      }
     }
   }
 }
 
 @Composable
-private fun ManualHostDialog(
+private fun HostAuthDialog(
+  title: String,
+  confirmLabel: String,
+  initialHost: String,
+  initialDisplayName: String,
+  initialPort: Int,
+  initialUseGuest: Boolean,
+  initialUsername: String,
+  initialPassword: String,
+  showDisplayNameField: Boolean,
+  showConnectionFields: Boolean,
+  helperMessage: String?,
   onDismiss: () -> Unit,
-  onConnect: (host: String, port: Int, useGuest: Boolean, user: String, pass: String) -> Unit,
+  onConfirm: (host: String, displayName: String, port: Int, useGuest: Boolean, user: String, pass: String) -> Unit,
 ) {
-  var host by remember { mutableStateOf("") }
-  var portText by remember { mutableStateOf("445") }
-  var useGuest by remember { mutableStateOf(true) }
-  var username by remember { mutableStateOf("") }
-  var password by remember { mutableStateOf("") }
+  var host by remember(initialHost) { mutableStateOf(initialHost) }
+  var displayName by remember(initialDisplayName) { mutableStateOf(initialDisplayName) }
+  var portText by remember(initialPort) { mutableStateOf(initialPort.toString()) }
+  var useGuest by remember(initialUseGuest) { mutableStateOf(initialUseGuest) }
+  var username by remember(initialUsername) { mutableStateOf(initialUsername) }
+  var password by remember(initialPassword) { mutableStateOf(initialPassword) }
 
   AlertDialog(
     onDismissRequest = onDismiss,
-    title = { Text("Connect to file share") },
+    title = { Text(title) },
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        OutlinedTextField(
-          value = host,
-          onValueChange = { host = it },
-          singleLine = true,
-          label = { Text("IP address or hostname") },
-          colors = subtleOutlinedTextFieldColors(),
-          modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-          value = portText,
-          onValueChange = { portText = it.filter { ch -> ch.isDigit() } },
-          singleLine = true,
-          label = { Text("Port") },
-          colors = subtleOutlinedTextFieldColors(),
-          modifier = Modifier.fillMaxWidth(),
-        )
+        if (!helperMessage.isNullOrBlank()) {
+          Text(
+            text = helperMessage,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+        if (showDisplayNameField) {
+          OutlinedTextField(
+            value = displayName,
+            onValueChange = { displayName = it },
+            singleLine = true,
+            label = { Text("Display name") },
+            colors = subtleOutlinedTextFieldColors(),
+            modifier = Modifier.fillMaxWidth().testTag("host_display_name_input"),
+          )
+        }
+        if (showConnectionFields) {
+          OutlinedTextField(
+            value = host,
+            onValueChange = { host = it },
+            singleLine = true,
+            label = { Text("IP address or hostname") },
+            colors = subtleOutlinedTextFieldColors(),
+            modifier = Modifier.fillMaxWidth().testTag("host_address_input"),
+          )
+          OutlinedTextField(
+            value = portText,
+            onValueChange = { portText = it.filter { ch -> ch.isDigit() } },
+            singleLine = true,
+            label = { Text("Port") },
+            colors = subtleOutlinedTextFieldColors(),
+            modifier = Modifier.fillMaxWidth().testTag("host_port_input"),
+          )
+        }
         Row(
           verticalAlignment = Alignment.CenterVertically,
           modifier =
@@ -1903,7 +2360,8 @@ private fun ManualHostDialog(
               .clip(RoundedCornerShape(8.dp))
               .tvFocusRing(RoundedCornerShape(8.dp))
               .clickable { useGuest = !useGuest }
-              .heightIn(min = 48.dp),
+              .heightIn(min = 48.dp)
+              .testTag("host_guest_toggle"),
         ) {
           Checkbox(checked = useGuest, onCheckedChange = { useGuest = it })
           Spacer(Modifier.width(8.dp))
@@ -1916,7 +2374,7 @@ private fun ManualHostDialog(
             singleLine = true,
             label = { Text("Username") },
             colors = subtleOutlinedTextFieldColors(),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().testTag("host_username_input"),
           )
           OutlinedTextField(
             value = password,
@@ -1925,18 +2383,27 @@ private fun ManualHostDialog(
             visualTransformation = PasswordVisualTransformation(),
             label = { Text("Password") },
             colors = subtleOutlinedTextFieldColors(),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().testTag("host_password_input"),
           )
         }
       }
     },
     confirmButton = {
       Button(
-        onClick = { onConnect(host.trim(), portText.toIntOrNull() ?: 445, useGuest, username.trim(), password) },
-        enabled = host.isNotBlank(),
-        modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)),
+        onClick = {
+          onConfirm(
+            host.trim(),
+            displayName.trim(),
+            portText.toIntOrNull() ?: 445,
+            useGuest,
+            username.trim(),
+            password,
+          )
+        },
+        enabled = host.isNotBlank() && (useGuest || username.isNotBlank()),
+        modifier = Modifier.heightIn(min = 48.dp).tvFocusRing(RoundedCornerShape(24.dp)).testTag("host_auth_confirm_button"),
       ) {
-        Text("Connect")
+        Text(confirmLabel)
       }
     },
     dismissButton = {

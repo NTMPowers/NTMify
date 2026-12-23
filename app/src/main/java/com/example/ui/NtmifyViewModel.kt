@@ -24,6 +24,7 @@ import com.example.playback.PlaybackController
 import com.example.playback.PlaybackProgress
 import com.example.playback.PlaybackQueueCoordinator
 import com.example.playback.PlaybackState
+import com.example.smb.CredentialCipher
 import com.example.smb.DiscoveredNasHost
 import com.example.smb.FolderScanTarget
 import com.example.smb.ScanProgress
@@ -74,6 +75,19 @@ data class HostTarget(
   val fallbackHost: String = "",
 )
 
+data class PendingAuthPrompt(
+  val hostAddress: String,
+  val displayName: String,
+  val port: Int = 445,
+  val useGuest: Boolean = false,
+  val username: String = "",
+  val password: String = "",
+  val fallbackHost: String = "",
+  val message: String = "",
+  val pendingShareName: String? = null,
+  val pendingBreadcrumbs: List<String> = emptyList(),
+)
+
 data class NasBrowserState(
   val activeSourceTab: SourceType = SourceType.SMB,
   val storageVolumes: List<StorageVolumeInfo> = emptyList(),
@@ -91,6 +105,7 @@ data class NasBrowserState(
   val isScanning: Boolean = false,
   val scanProgress: ScanProgress? = null,
   val errorMessage: String? = null,
+  val authPrompt: PendingAuthPrompt? = null,
   val targetPlaylistId: Long? = null,
   val selectedFolders: Map<String, FolderScanTarget> = emptyMap(),
   val savedPlaylistFolders: List<PlaylistFolderEntity> = emptyList(),
@@ -303,7 +318,10 @@ class NtmifyViewModel(
         queueTracks = effectiveTracks,
         filteredQueueTracks = effectiveFilteredTracks,
         currentTrack = resolvedCurrentTrack,
-        playback = playback.copy(waitingForSources = playback.waitingForSources || allUnavailable),
+        playback =
+          playback.copy(
+            waitingForSources = !playback.isPlaying && (playback.waitingForSources || allUnavailable)
+          ),
         preferences = aux.prefs,
         queueSearchQuery = queue.searchQuery,
         appliedPlaybackFilter = appliedFilter,
@@ -1331,14 +1349,15 @@ class NtmifyViewModel(
                 .sortedBy { it.serviceName.lowercase(Locale.ROOT) }
             state.copy(discoveredHosts = merged)
           }
+          val savedMatch = findSavedHost(picked.hostAddress, picked.fallbackHost)
           connectToHost(
             hostAddress = picked.hostAddress,
-            displayName = picked.serviceName,
-            port = picked.port,
-            useGuest = true,
-            username = "",
-            password = "",
-            fallbackHost = picked.fallbackHost,
+            displayName = savedMatch?.displayName ?: picked.serviceName,
+            port = savedMatch?.port ?: picked.port,
+            useGuest = savedMatch?.useGuest ?: true,
+            username = savedMatch?.username.orEmpty(),
+            password = savedMatch?.let { decryptHostPassword(it) }.orEmpty(),
+            fallbackHost = picked.fallbackHost.ifBlank { savedMatch?.fallbackHost.orEmpty() },
           )
         }
       }
@@ -1352,6 +1371,145 @@ class NtmifyViewModel(
     _nasState.update { it.copy(isDiscovering = false) }
   }
 
+  private fun findSavedHost(hostAddress: String, fallbackHost: String = ""): SavedHostEntity? =
+    _nasState.value.savedHosts.firstOrNull { saved ->
+      saved.hostAddress.equals(hostAddress, ignoreCase = true) ||
+        (fallbackHost.isNotBlank() && saved.hostAddress.equals(fallbackHost, ignoreCase = true)) ||
+        (saved.fallbackHost.isNotBlank() && saved.fallbackHost.equals(hostAddress, ignoreCase = true))
+    }
+
+  fun decryptHostPassword(saved: SavedHostEntity): String =
+    CredentialCipher.decrypt(saved.password)
+
+  fun dismissAuthPrompt() {
+    _nasState.update { it.copy(authPrompt = null) }
+  }
+
+  fun submitAuthPrompt(
+    hostAddress: String,
+    displayName: String,
+    port: Int,
+    useGuest: Boolean,
+    username: String,
+    password: String,
+    fallbackHost: String,
+  ) {
+    val prompt = _nasState.value.authPrompt
+    _nasState.update { it.copy(authPrompt = null) }
+    val pendingShare = prompt?.pendingShareName
+    val pendingCrumbs = prompt?.pendingBreadcrumbs.orEmpty()
+    if (!pendingShare.isNullOrBlank()) {
+      if (fallbackHost.isNotBlank()) {
+        smbRepository.registerHostFallback(hostAddress, fallbackHost)
+      }
+      val effectiveUser = if (useGuest) "" else username.trim()
+      val effectivePass = if (useGuest) "" else password
+      smbRepository.setCredentials(
+        hostAddress,
+        SmbCredentials(username = effectiveUser, password = effectivePass, useGuest = useGuest),
+      )
+      val target =
+        HostTarget(
+          hostAddress = hostAddress,
+          displayName = displayName,
+          port = port,
+          useGuest = useGuest,
+          username = effectiveUser,
+          fallbackHost = fallbackHost,
+        )
+      _nasState.update { it.copy(selectedHost = target, selectedShare = pendingShare) }
+      loadSmbFolder(target, pendingShare, pendingCrumbs, persistHostOnSuccess = true, pendingPassword = effectivePass)
+    } else {
+      connectToHost(
+        hostAddress = hostAddress,
+        displayName = displayName,
+        port = port,
+        useGuest = useGuest,
+        username = if (useGuest) "" else username.trim(),
+        password = if (useGuest) "" else password,
+        fallbackHost = fallbackHost,
+      )
+    }
+  }
+
+  fun saveHostConfig(
+    originalHostAddress: String?,
+    hostAddress: String,
+    displayName: String,
+    port: Int,
+    useGuest: Boolean,
+    username: String,
+    password: String,
+    fallbackHost: String,
+  ) {
+    val cleanHost = hostAddress.trim()
+    if (cleanHost.isEmpty()) return
+    val cleanName = displayName.trim().ifEmpty { cleanHost }
+    val effectiveUser = if (useGuest) "" else username.trim()
+    val effectivePass = if (useGuest) "" else password
+    val encryptedPassword = CredentialCipher.encrypt(effectivePass)
+    val effectiveFallback = fallbackHost.trim()
+
+    if (effectiveFallback.isNotBlank()) {
+      smbRepository.registerHostFallback(cleanHost, effectiveFallback)
+    }
+    if (!originalHostAddress.isNullOrBlank() && !originalHostAddress.equals(cleanHost, ignoreCase = true)) {
+      smbRepository.clearCredentials(originalHostAddress)
+    }
+    smbRepository.setCredentials(
+      cleanHost,
+      SmbCredentials(username = effectiveUser, password = effectivePass, useGuest = useGuest),
+    )
+
+    viewModelScope.launch {
+      if (!originalHostAddress.isNullOrBlank() && !originalHostAddress.equals(cleanHost, ignoreCase = true)) {
+        playlistRepository.deleteSavedHost(originalHostAddress)
+      }
+      playlistRepository.upsertSavedHost(
+        SavedHostEntity(
+          hostAddress = cleanHost,
+          displayName = cleanName,
+          port = port,
+          useGuest = useGuest,
+          username = effectiveUser,
+          password = encryptedPassword,
+          fallbackHost = effectiveFallback,
+        )
+      )
+    }
+
+    _nasState.update { state ->
+      val updatedSelected =
+        state.selectedHost?.takeIf {
+          it.hostAddress.equals(originalHostAddress ?: cleanHost, ignoreCase = true)
+        }?.copy(
+          hostAddress = cleanHost,
+          displayName = cleanName,
+          port = port,
+          useGuest = useGuest,
+          username = effectiveUser,
+          fallbackHost = effectiveFallback,
+        ) ?: state.selectedHost
+      state.copy(selectedHost = updatedSelected, errorMessage = null)
+    }
+    _events.tryEmit(UiEvent.Message("Saved settings for $cleanName"))
+  }
+
+  fun deleteSavedHost(hostAddress: String) {
+    smbRepository.clearCredentials(hostAddress)
+    viewModelScope.launch {
+      playlistRepository.deleteSavedHost(hostAddress)
+    }
+    _nasState.update { state ->
+      if (state.selectedHost?.hostAddress.equals(hostAddress, ignoreCase = true)) {
+        state.copy(selectedHost = null, selectedShare = null, shares = emptyList(), entries = emptyList())
+      } else {
+        state
+      }
+    }
+    _events.tryEmit(UiEvent.Message("Removed saved file share"))
+  }
+
   fun connectToHost(
     hostAddress: String,
     displayName: String,
@@ -1361,20 +1519,25 @@ class NtmifyViewModel(
     password: String = "",
     fallbackHost: String = "",
   ) {
+    val cleanHost = hostAddress.trim()
+    if (cleanHost.isEmpty()) return
+    val cleanName = displayName.trim().ifEmpty { cleanHost }
+    val effectiveUser = if (useGuest) "" else username.trim()
+    val effectivePass = if (useGuest) "" else password
     if (fallbackHost.isNotBlank()) {
-      smbRepository.registerHostFallback(hostAddress, fallbackHost)
+      smbRepository.registerHostFallback(cleanHost, fallbackHost)
     }
     smbRepository.setCredentials(
-      hostAddress,
-      SmbCredentials(username = username, password = password, useGuest = useGuest),
+      cleanHost,
+      SmbCredentials(username = effectiveUser, password = effectivePass, useGuest = useGuest),
     )
     val target =
       HostTarget(
-        hostAddress = hostAddress,
-        displayName = displayName,
+        hostAddress = cleanHost,
+        displayName = cleanName,
         port = port,
         useGuest = useGuest,
-        username = username,
+        username = effectiveUser,
         fallbackHost = fallbackHost,
       )
     _nasState.update {
@@ -1388,44 +1551,76 @@ class NtmifyViewModel(
         entries = emptyList(),
         isLoadingEntries = true,
         errorMessage = null,
+        authPrompt = null,
       )
     }
 
     activeBrowseJob?.cancel()
-    val loadKey = "host:$hostAddress"
+    val loadKey = "host:$cleanHost"
     activeBrowseJob =
       viewModelScope.launch {
-        playlistRepository.upsertSavedHost(
-          SavedHostEntity(
-            hostAddress = hostAddress,
-            displayName = displayName,
-            port = port,
-            useGuest = useGuest,
-            username = username,
-            password = password,
-            fallbackHost = fallbackHost,
-          )
-        )
         smbRepository
-          .listShares(hostAddress, port, fallbackHost)
+          .listShares(cleanHost, port, fallbackHost)
           .onSuccess { shareList ->
+            val encryptedPassword = CredentialCipher.encrypt(effectivePass)
+            playlistRepository.upsertSavedHost(
+              SavedHostEntity(
+                hostAddress = cleanHost,
+                displayName = cleanName,
+                port = port,
+                useGuest = useGuest,
+                username = effectiveUser,
+                password = encryptedPassword,
+                fallbackHost = fallbackHost,
+              )
+            )
             _nasState.update {
               it.copy(
                 shares = shareList,
                 isLoadingEntries = false,
                 completedLoadKey = loadKey,
                 errorMessage = null,
+                authPrompt = null,
               )
             }
           }
           .onFailure { err ->
-            _nasState.update {
-              it.copy(
-                shares = emptyList(),
-                isLoadingEntries = false,
-                completedLoadKey = loadKey,
-                errorMessage = err.localizedMessage ?: "Could not connect to $displayName",
-              )
+            if (SmbRepository.isSmbAuthFailure(err)) {
+              val promptMessage =
+                if (useGuest) {
+                  "Guest access was declined for $cleanName. Enter a username and password to connect."
+                } else {
+                  "Sign-in failed for $cleanName. Check your username and password."
+                }
+              _nasState.update {
+                it.copy(
+                  selectedHost = null,
+                  shares = emptyList(),
+                  isLoadingEntries = false,
+                  completedLoadKey = "root:${SourceType.SMB.name}",
+                  errorMessage = null,
+                  authPrompt =
+                    PendingAuthPrompt(
+                      hostAddress = cleanHost,
+                      displayName = cleanName,
+                      port = port,
+                      useGuest = false,
+                      username = effectiveUser,
+                      password = "",
+                      fallbackHost = fallbackHost,
+                      message = promptMessage,
+                    ),
+                )
+              }
+            } else {
+              _nasState.update {
+                it.copy(
+                  shares = emptyList(),
+                  isLoadingEntries = false,
+                  completedLoadKey = loadKey,
+                  errorMessage = err.localizedMessage ?: "Could not connect to $cleanName",
+                )
+              }
             }
           }
       }
@@ -1510,7 +1705,13 @@ class NtmifyViewModel(
     return true
   }
 
-  private fun loadSmbFolder(host: HostTarget, share: String, breadcrumbs: List<String>) {
+  private fun loadSmbFolder(
+    host: HostTarget,
+    share: String,
+    breadcrumbs: List<String>,
+    persistHostOnSuccess: Boolean = false,
+    pendingPassword: String = "",
+  ) {
     activeBrowseJob?.cancel()
     val loadKey = "smb:${host.hostAddress}:$share:${breadcrumbs.joinToString("/")}"
     _nasState.update {
@@ -1526,23 +1727,69 @@ class NtmifyViewModel(
         smbRepository
           .listDirectory(host.hostAddress, host.port, share, relativePath, host.fallbackHost)
           .onSuccess { items ->
+            if (persistHostOnSuccess) {
+              val encryptedPassword =
+                CredentialCipher.encrypt(if (host.useGuest) "" else pendingPassword)
+              playlistRepository.upsertSavedHost(
+                SavedHostEntity(
+                  hostAddress = host.hostAddress,
+                  displayName = host.displayName,
+                  port = host.port,
+                  useGuest = host.useGuest,
+                  username = if (host.useGuest) "" else host.username,
+                  password = encryptedPassword,
+                  fallbackHost = host.fallbackHost,
+                )
+              )
+            }
             _nasState.update {
               it.copy(
                 entries = items,
                 isLoadingEntries = false,
                 completedLoadKey = loadKey,
                 errorMessage = null,
+                authPrompt = null,
               )
             }
           }
           .onFailure { err ->
-            _nasState.update {
-              it.copy(
-                entries = emptyList(),
-                isLoadingEntries = false,
-                completedLoadKey = loadKey,
-                errorMessage = err.localizedMessage ?: "Unable to open folder",
-              )
+            if (SmbRepository.isSmbAuthFailure(err)) {
+              val promptMessage =
+                if (host.useGuest) {
+                  "Guest access was declined for $share on ${host.displayName}. Enter a username and password to continue."
+                } else {
+                  "Sign-in failed for $share on ${host.displayName}. Check your username and password."
+                }
+              _nasState.update {
+                it.copy(
+                  entries = emptyList(),
+                  isLoadingEntries = false,
+                  completedLoadKey = loadKey,
+                  errorMessage = null,
+                  authPrompt =
+                    PendingAuthPrompt(
+                      hostAddress = host.hostAddress,
+                      displayName = host.displayName,
+                      port = host.port,
+                      useGuest = false,
+                      username = host.username,
+                      password = "",
+                      fallbackHost = host.fallbackHost,
+                      message = promptMessage,
+                      pendingShareName = share,
+                      pendingBreadcrumbs = breadcrumbs,
+                    ),
+                )
+              }
+            } else {
+              _nasState.update {
+                it.copy(
+                  entries = emptyList(),
+                  isLoadingEntries = false,
+                  completedLoadKey = loadKey,
+                  errorMessage = err.localizedMessage ?: "Unable to open folder",
+                )
+              }
             }
           }
       }

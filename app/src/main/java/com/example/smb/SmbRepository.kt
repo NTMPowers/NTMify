@@ -11,8 +11,10 @@ import com.example.data.TrackEntity
 import com.example.lyrics.SmbLyricsExtractor
 import com.example.source.LocalAndUsbRepository
 import com.example.source.SourceConfig
+import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.msfscc.FileAttributes
+import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.smbj.SMBClient
@@ -171,6 +173,18 @@ class SmbRepository(private val context: Context) {
 
   fun setCredentials(host: String, credentials: SmbCredentials) {
     credentialsByHost[host] = credentials
+    fallbackByHost[host]?.takeIf { it.isNotBlank() }?.let { fb ->
+      credentialsByHost[fb] = credentials
+    }
+    invalidateHost(host)
+  }
+
+  fun clearCredentials(host: String) {
+    credentialsByHost.remove(host)
+    fallbackByHost[host]?.takeIf { it.isNotBlank() }?.let { fb ->
+      credentialsByHost.remove(fb)
+      invalidateHost(fb)
+    }
     invalidateHost(host)
   }
 
@@ -1334,6 +1348,44 @@ class SmbRepository(private val context: Context) {
     fun buildFolderKey(host: String, port: Int, shareName: String, relativePath: String): String {
       val norm = normalizeSmbPath(relativePath)
       return "$host:$port/$shareName/$norm"
+    }
+
+    fun isSmbAuthFailure(error: Throwable?): Boolean {
+      var current = error
+      val visited = HashSet<Throwable>()
+      while (current != null && visited.add(current)) {
+        if (current is SMBApiException) {
+          when (current.status) {
+            NtStatus.STATUS_LOGON_FAILURE,
+            NtStatus.STATUS_ACCESS_DENIED,
+            NtStatus.STATUS_ACCOUNT_DISABLED,
+            NtStatus.STATUS_PASSWORD_EXPIRED,
+            NtStatus.STATUS_LOGON_TYPE_NOT_GRANTED -> return true
+            else -> Unit
+          }
+          when (current.statusCode) {
+            0xC000006AL, // STATUS_WRONG_PASSWORD
+            0xC000006EL, // STATUS_ACCOUNT_RESTRICTION
+            0xC000006FL, // STATUS_INVALID_LOGON_HOURS
+            0xC0000070L, // STATUS_INVALID_WORKSTATION
+            0xC0000224L, // STATUS_PASSWORD_MUST_CHANGE
+            0xC0000413L -> return true // STATUS_AUTHENTICATION_FIREWALL_FAILED
+          }
+        }
+        val msg = current.message.orEmpty().lowercase(Locale.ROOT)
+        if (
+          msg.contains("status_logon_failure") ||
+            msg.contains("status_access_denied") ||
+            msg.contains("status_wrong_password") ||
+            msg.contains("authentication failed") ||
+            msg.contains("logon failure") ||
+            msg.contains("access denied")
+        ) {
+          return true
+        }
+        current = current.cause
+      }
+      return false
     }
 
     fun buildSmbUri(host: String, port: Int, shareName: String, relativePath: String): String {

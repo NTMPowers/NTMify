@@ -77,7 +77,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -139,12 +138,14 @@ import com.example.ui.components.rememberIsTelevision
 import com.example.ui.components.subtleOutlinedTextFieldColors
 import com.example.ui.components.tvFocusRing
 import kotlin.math.abs
-import kotlinx.coroutines.Job
+import kotlin.math.floor
+import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 
 @Composable
 fun PlayerAndQueuePane(
@@ -1566,14 +1567,16 @@ private fun RandomizedQueueSection(
   val listState = rememberLazyListState()
   val currentRowFocusRequester = remember { FocusRequester() }
   val acceleratedFocusRequester = remember { FocusRequester() }
-  val coroutineScope = rememberCoroutineScope()
+  val queueHoldAnchorRequester = remember { FocusRequester() }
   val bottomFadePx = with(LocalDensity.current) { 52.dp.roundToPx() }
   var playlistMenuExpanded by remember { mutableStateOf(false) }
   var focusedQueueIndex by remember { mutableIntStateOf(-1) }
   var holdDirection by remember { mutableIntStateOf(0) }
-  var holdStartMs by remember { mutableLongStateOf(0L) }
-  var acceleratedTargetIndex by remember { mutableIntStateOf(-1) }
-  var acceleratedScrollJob by remember { mutableStateOf<Job?>(null) }
+  var fastScrollIndex by remember { mutableIntStateOf(-1) }
+  var landRequestTrigger by remember { mutableIntStateOf(0) }
+  var isAnchorFocused by remember { mutableStateOf(false) }
+  var pendingEnterConsume by remember { mutableStateOf(false) }
+  var isTransferringFocus by remember { mutableStateOf(false) }
   val currentTrackId = uiState.playback.currentTrackId
   val displayTracks = uiState.filteredQueueTracks
   val firstTrackId = displayTracks.firstOrNull()?.id
@@ -1590,14 +1593,138 @@ private fun RandomizedQueueSection(
 
   LaunchedEffect(firstTrackId, lastTrackId, displayTracks.size) {
     if (displayTracks.isEmpty()) {
-      acceleratedScrollJob?.cancel()
-      acceleratedScrollJob = null
       focusedQueueIndex = -1
       holdDirection = 0
-      holdStartMs = 0L
-      acceleratedTargetIndex = -1
+      fastScrollIndex = -1
     } else if (focusedQueueIndex >= displayTracks.size) {
       focusedQueueIndex = displayTracks.lastIndex
+    }
+  }
+
+  val ensureIndexVisible: suspend (Int) -> Unit = { idx ->
+    val layoutInfo = listState.layoutInfo
+    val usableHeight = (layoutInfo.viewportEndOffset - bottomFadePx).coerceAtLeast(1)
+    val items = layoutInfo.visibleItemsInfo
+    val matching = items.firstOrNull { it.index == idx }
+    if (matching != null && matching.offset >= 0 && matching.offset + matching.size <= usableHeight) {
+      // Already comfortably visible; avoid shifting the list unnecessarily on single taps.
+    } else if (items.isNotEmpty()) {
+      val avgItemHeight = (items.sumOf { it.size } / items.size).coerceAtLeast(1)
+      val firstVisible = listState.firstVisibleItemIndex
+      if (idx < firstVisible || (matching != null && matching.offset < 0)) {
+        listState.scrollToItem(idx, 0)
+      } else {
+        val desiredTopFloat = (idx.toFloat() - ((usableHeight - avgItemHeight).toFloat() / avgItemHeight)).coerceAtLeast(0f)
+        val topIdx = desiredTopFloat.toInt().coerceIn(0, displayTracks.lastIndex)
+        val offsetPx = ((desiredTopFloat - topIdx) * avgItemHeight).roundToInt().coerceAtLeast(0)
+        listState.scrollToItem(topIdx, offsetPx)
+      }
+    } else {
+      listState.scrollToItem(idx, 0)
+    }
+  }
+
+  // Seamless 60fps queue scroller:
+  // - Instant 1-row step on press
+  // - Short 180ms key-repeat pause, then steady 8 tracks/sec through 1.0s
+  // - Smooth quadratic ramp from 8 tracks/sec at 1.0s up to 450 tracks/sec at 4.0s
+  // - Sub-pixel scrolling keeps the highlighted row centered smoothly with zero stutter or focus escape.
+  LaunchedEffect(holdDirection) {
+    if (holdDirection != 0) {
+      val dir = holdDirection
+      val startIdx = fastScrollIndex.takeIf { it in displayTracks.indices } ?: focusedQueueIndex.coerceIn(0, displayTracks.lastIndex)
+      ensureIndexVisible(startIdx)
+
+      val holdStartNanos = withFrameNanos { it }
+      var lastFrameNanos = holdStartNanos
+      var scrollPos = startIdx.toFloat()
+      val initialRepeatDelaySec = 0.18f
+      val rampStartSec = 1.0f
+      val rampDurationSec = 3.0f
+      val baseSpeed = 8f
+      val maxSpeed = 450f
+      var cameraBlend = 0f
+
+      while (isActive && holdDirection == dir && displayTracks.isNotEmpty()) {
+        val frameNanos = withFrameNanos { it }
+        val dt = ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+        lastFrameNanos = frameNanos
+        val elapsedSec = (frameNanos - holdStartNanos) / 1_000_000_000f
+
+        if (elapsedSec < initialRepeatDelaySec) {
+          continue
+        }
+
+        val speed =
+          if (elapsedSec < rampStartSec) {
+            baseSpeed
+          } else {
+            val t = ((elapsedSec - rampStartSec) / rampDurationSec).coerceIn(0f, 1f)
+            baseSpeed + (t * t) * (maxSpeed - baseSpeed)
+          }
+
+        val maxIdxFloat = displayTracks.lastIndex.toFloat()
+        scrollPos = (scrollPos + dir * speed * dt).coerceIn(0f, maxIdxFloat)
+        val targetIdx = scrollPos.roundToInt().coerceIn(0, displayTracks.lastIndex)
+        fastScrollIndex = targetIdx
+        focusedQueueIndex = targetIdx
+
+        val layoutInfo = listState.layoutInfo
+        val items = layoutInfo.visibleItemsInfo
+        if (elapsedSec < rampStartSec) {
+          // Keep taps & slow holds steady unless the highlight reaches the viewport edge.
+          ensureIndexVisible(targetIdx)
+        } else if (items.isNotEmpty()) {
+          val usableHeight = (layoutInfo.viewportEndOffset - bottomFadePx).coerceAtLeast(1)
+          val avgItemHeight = (items.sumOf { it.size } / items.size).coerceAtLeast(1)
+          val currentTopFloat =
+            listState.firstVisibleItemIndex.toFloat() +
+              (listState.firstVisibleItemScrollOffset.toFloat() / avgItemHeight.toFloat())
+          val desiredTopFloat =
+            (scrollPos - ((usableHeight - avgItemHeight).toFloat() / (2f * avgItemHeight)))
+              .coerceIn(0f, maxIdxFloat)
+          // Smoothly ease camera toward centered tracking when acceleration kicks in.
+          cameraBlend = (cameraBlend + dt * 5f).coerceAtMost(1f)
+          val blendedTopFloat = currentTopFloat + (desiredTopFloat - currentTopFloat) * cameraBlend
+          val topIdx = blendedTopFloat.toInt().coerceIn(0, displayTracks.lastIndex)
+          val scrollOffsetPx = ((blendedTopFloat - topIdx) * avgItemHeight).roundToInt().coerceAtLeast(0)
+          listState.scrollToItem(topIdx, scrollOffsetPx)
+        }
+      }
+    }
+  }
+
+  // Dedicated landing effect so quick KeyDown -> KeyUp taps within a single frame
+  // (where holdDirection coalesces 0 -> ±1 -> 0) never leave focus stranded on the hold anchor.
+  LaunchedEffect(landRequestTrigger) {
+    if (landRequestTrigger <= 0 || holdDirection != 0) return@LaunchedEffect
+    val landIdx = fastScrollIndex
+    if (landIdx !in displayTracks.indices) {
+      fastScrollIndex = -1
+      return@LaunchedEffect
+    }
+    ensureIndexVisible(landIdx)
+    var landed = false
+    for (attempt in 0 until 6) {
+      withFrameNanos {}
+      if (holdDirection != 0) return@LaunchedEffect
+      if (listState.layoutInfo.visibleItemsInfo.none { it.index == landIdx }) {
+        listState.scrollToItem(landIdx, 0)
+        withFrameNanos {}
+        if (holdDirection != 0) return@LaunchedEffect
+      }
+      isTransferringFocus = true
+      landed =
+        try {
+          runCatching { acceleratedFocusRequester.requestFocus() }.getOrDefault(false)
+        } finally {
+          isTransferringFocus = false
+        }
+      if (landed) break
+    }
+    if (landed) {
+      focusedQueueIndex = landIdx
+      fastScrollIndex = -1
     }
   }
 
@@ -1764,110 +1891,136 @@ private fun RandomizedQueueSection(
       }
     } else {
       val queueBg = MaterialTheme.colorScheme.surfaceContainerLowest
-      Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+      Box(
+        modifier =
+          Modifier.weight(1f)
+            .fillMaxWidth()
+            .onFocusChanged { focusState ->
+              if (!focusState.hasFocus && !isTransferringFocus) {
+                holdDirection = 0
+                pendingEnterConsume = false
+                if (fastScrollIndex >= 0) {
+                  fastScrollIndex = -1
+                }
+              }
+            }
+            .onPreviewKeyEvent { ev ->
+              if (!isTv || displayTracks.isEmpty()) return@onPreviewKeyEvent false
+
+              val isEnterKey =
+                ev.key == Key.DirectionCenter ||
+                  ev.key == Key.Enter ||
+                  ev.key == Key.NumPadEnter
+              if (isEnterKey) {
+                if (ev.type == KeyEventType.KeyUp && pendingEnterConsume) {
+                  pendingEnterConsume = false
+                  return@onPreviewKeyEvent true
+                }
+                if (
+                  ev.type == KeyEventType.KeyDown &&
+                    ev.nativeKeyEvent.repeatCount == 0 &&
+                    (isAnchorFocused || fastScrollIndex in displayTracks.indices || holdDirection != 0)
+                ) {
+                  val activeIdx =
+                    fastScrollIndex.takeIf { it in displayTracks.indices }
+                      ?: focusedQueueIndex.takeIf { it in displayTracks.indices }
+                      ?: targetFocusIndex.takeIf { it in displayTracks.indices }
+                  if (activeIdx != null) {
+                    holdDirection = 0
+                    pendingEnterConsume = true
+                    onPlayTrack(displayTracks[activeIdx])
+                    landRequestTrigger++
+                    return@onPreviewKeyEvent true
+                  }
+                }
+                return@onPreviewKeyEvent false
+              }
+
+              if (
+                ev.type == KeyEventType.KeyDown &&
+                  ev.key == Key.DirectionLeft &&
+                  (isAnchorFocused || fastScrollIndex in displayTracks.indices || holdDirection != 0)
+              ) {
+                holdDirection = 0
+                fastScrollIndex = -1
+                return@onPreviewKeyEvent onMoveLeftFromQueue()
+              }
+
+              val isUp = ev.key == Key.DirectionUp
+              val isDown = ev.key == Key.DirectionDown
+              if (!isUp && !isDown) return@onPreviewKeyEvent false
+
+              if (ev.type == KeyEventType.KeyUp) {
+                val wasActive = holdDirection != 0 || fastScrollIndex >= 0
+                holdDirection = 0
+                if (fastScrollIndex >= 0) {
+                  landRequestTrigger++
+                }
+                return@onPreviewKeyEvent wasActive
+              }
+              if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+
+              val dir = if (isDown) 1 else -1
+              if (ev.nativeKeyEvent.repeatCount == 0) {
+                val currentIdx =
+                  fastScrollIndex.takeIf { it in displayTracks.indices }
+                    ?: focusedQueueIndex.takeIf { it in displayTracks.indices }
+                    ?: targetFocusIndex.coerceIn(0, displayTracks.lastIndex)
+                // Only allow exiting UP to the filter box on a fresh press from row 0.
+                if (dir < 0 && currentIdx == 0) {
+                  holdDirection = 0
+                  fastScrollIndex = -1
+                  return@onPreviewKeyEvent false
+                }
+                val nextIdx = (currentIdx + dir).coerceIn(0, displayTracks.lastIndex)
+                fastScrollIndex = nextIdx
+                focusedQueueIndex = nextIdx
+                holdDirection = dir
+                isTransferringFocus = true
+                try {
+                  runCatching { queueHoldAnchorRequester.requestFocus() }
+                } finally {
+                  isTransferringFocus = false
+                }
+                return@onPreviewKeyEvent true
+              }
+
+              // While held, keep swallowing native repeats so Compose never steals focus out of the queue.
+              if (holdDirection != dir) {
+                holdDirection = dir
+                isTransferringFocus = true
+                try {
+                  runCatching { queueHoldAnchorRequester.requestFocus() }
+                } finally {
+                  isTransferringFocus = false
+                }
+              }
+              true
+            }
+      ) {
+        // Unrecyclable anchor inside this Box keeps KeyUp and repeat events arriving while rows recycle.
+        Box(
+          modifier =
+            Modifier.size(1.dp)
+              .align(Alignment.BottomEnd)
+              .focusRequester(queueHoldAnchorRequester)
+              .onFocusChanged { state ->
+                isAnchorFocused = state.isFocused
+                if (isTv && state.isFocused && holdDirection == 0) {
+                  if (fastScrollIndex in displayTracks.indices) {
+                    landRequestTrigger++
+                  } else if (focusedQueueIndex !in displayTracks.indices) {
+                    runCatching { currentRowFocusRequester.requestFocus() }
+                  }
+                }
+              }
+              .focusable()
+              .testTag("queue_hold_anchor")
+        )
         LazyColumn(
           state = listState,
           contentPadding = PaddingValues(top = 6.dp, bottom = 48.dp),
-          modifier =
-            Modifier.fillMaxSize()
-              .onFocusChanged { focusState ->
-                if (!focusState.hasFocus && acceleratedScrollJob?.isActive != true) {
-                  holdDirection = 0
-                  holdStartMs = 0L
-                  acceleratedTargetIndex = -1
-                }
-              }
-              .onPreviewKeyEvent { ev ->
-                if (!isTv || displayTracks.isEmpty()) return@onPreviewKeyEvent false
-                val isUp = ev.key == Key.DirectionUp
-                val isDown = ev.key == Key.DirectionDown
-                if (!isUp && !isDown) return@onPreviewKeyEvent false
-
-                if (ev.type == KeyEventType.KeyUp) {
-                  holdDirection = 0
-                  holdStartMs = 0L
-                  return@onPreviewKeyEvent false
-                }
-                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-
-                val dir = if (isDown) 1 else -1
-                if (ev.nativeKeyEvent.repeatCount == 0) {
-                  acceleratedScrollJob?.cancel()
-                  acceleratedScrollJob = null
-                  acceleratedTargetIndex = -1
-                  holdDirection = dir
-                  holdStartMs = SystemClock.elapsedRealtime()
-                  return@onPreviewKeyEvent false
-                }
-
-                val now = SystemClock.elapsedRealtime()
-                if (holdDirection != dir || holdStartMs == 0L) {
-                  holdDirection = dir
-                  holdStartMs = now
-                }
-                val elapsedMs = now - holdStartMs
-                val step =
-                  when {
-                    elapsedMs < 350L -> 1
-                    elapsedMs < 900L -> 3
-                    elapsedMs < 1500L -> 7
-                    elapsedMs < 2200L -> 15
-                    else -> 25
-                  }
-                val baseIdx =
-                  when {
-                    acceleratedTargetIndex >= 0 -> acceleratedTargetIndex
-                    focusedQueueIndex >= 0 -> focusedQueueIndex
-                    targetFocusIndex >= 0 -> targetFocusIndex
-                    else -> 0
-                  }
-                val nextIdx = (baseIdx + dir * step).coerceIn(0, displayTracks.lastIndex)
-                if (nextIdx == baseIdx) {
-                  return@onPreviewKeyEvent true
-                }
-                acceleratedTargetIndex = nextIdx
-                focusedQueueIndex = nextIdx
-                if (acceleratedScrollJob?.isActive != true) {
-                  acceleratedScrollJob =
-                    coroutineScope.launch {
-                      while (true) {
-                        val target = acceleratedTargetIndex
-                        if (target < 0 || target !in displayTracks.indices) break
-                        val isFullyVisible =
-                          listState.layoutInfo.visibleItemsInfo.any { item ->
-                            item.index == target &&
-                              item.offset >= 0 &&
-                              item.offset + item.size <= listState.layoutInfo.viewportEndOffset - bottomFadePx
-                          }
-                        if (!isFullyVisible) {
-                          val visibleCount = listState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(4)
-                          val scrollIdx =
-                            if (dir >= 0) {
-                              (target - (visibleCount - 3).coerceAtLeast(1)).coerceAtLeast(0)
-                            } else {
-                              (target - 1).coerceAtLeast(0)
-                            }
-                          listState.scrollToItem(scrollIdx)
-                        }
-                        withFrameNanos {}
-                        if (acceleratedTargetIndex != target) continue
-                        val attached = listState.layoutInfo.visibleItemsInfo.any { it.index == target }
-                        if (!attached) {
-                          listState.scrollToItem(target)
-                          withFrameNanos {}
-                        }
-                        if (acceleratedTargetIndex == target) {
-                          runCatching { acceleratedFocusRequester.requestFocus() }
-                          acceleratedTargetIndex = -1
-                          break
-                        }
-                      }
-                      acceleratedScrollJob = null
-                    }
-                }
-                true
-              }
-              .testTag("queue_list"),
+          modifier = Modifier.fillMaxSize().testTag("queue_list"),
         ) {
           itemsIndexed(
             items = displayTracks,
@@ -1881,10 +2034,15 @@ private fun RandomizedQueueSection(
               track = track,
               isCurrent = isCurrent,
               isUnavailable = isUnavailable,
+              isFastScrollSelected = index == fastScrollIndex,
               rowFocusRequester = if (index == targetFocusIndex) currentRowFocusRequester else null,
               secondaryFocusRequester =
-                if (index == acceleratedTargetIndex) acceleratedFocusRequester else null,
-              onRowHasFocus = { focusedQueueIndex = index },
+                if (index == fastScrollIndex) acceleratedFocusRequester else null,
+              onRowHasFocus = {
+                if (holdDirection == 0) {
+                  focusedQueueIndex = index
+                }
+              },
               onMoveLeftFromQueue = onMoveLeftFromQueue,
               onPlay = { onPlayTrack(track) },
               onRemove = { onRemoveTrack(track) },
@@ -2265,6 +2423,7 @@ private fun QueueTrackRow(
   track: TrackEntity,
   isCurrent: Boolean,
   isUnavailable: Boolean,
+  isFastScrollSelected: Boolean = false,
   rowFocusRequester: FocusRequester? = null,
   secondaryFocusRequester: FocusRequester? = null,
   onRowHasFocus: () -> Unit = {},
@@ -2298,7 +2457,7 @@ private fun QueueTrackRow(
         }
         .clip(RoundedCornerShape(10.dp))
         .background(bgColor)
-        .tvFocusRing(RoundedCornerShape(10.dp))
+        .tvFocusRing(RoundedCornerShape(10.dp), forceFocused = isFastScrollSelected)
         .clickable(onClick = onPlay)
         .alpha(if (isUnavailable) 0.48f else 1f)
         .padding(start = 8.dp, end = 2.dp, top = 6.dp, bottom = 6.dp)

@@ -376,6 +376,12 @@ class ExampleUnitTest {
     assertFalse(buffering.copy(waitingForSources = true).showPauseControl)
     assertFalse(buffering.copy(playbackEnded = true).showPauseControl)
     assertFalse(buffering.copy(currentTrackId = null).showPauseControl)
+
+    // When audio is actively playing, never lie and show Play even if flags are stale.
+    assertTrue(buffering.copy(isPlaying = true, waitingForSources = true).showPauseControl)
+    assertTrue(buffering.copy(isPlaying = true, playbackEnded = true).showPauseControl)
+    assertTrue(buffering.copy(isPlaying = true, currentTrackId = null).showPauseControl)
+    assertTrue(buffering.copy(isPlaying = true, playWhenReady = false).showPauseControl)
   }
 
   @Test

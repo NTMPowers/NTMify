@@ -529,6 +529,10 @@ class PlaylistRepository(private val dao: PlaylistDao) {
     dao.upsertSavedHost(host)
   }
 
+  suspend fun deleteSavedHost(hostAddress: String) {
+    dao.deleteSavedHost(hostAddress)
+  }
+
   suspend fun getSavedHostsOnce(): List<SavedHostEntity> = dao.getSavedHostsOnce()
 
   private fun defaultSourceId(type: SourceType, host: String, port: Int): String =
