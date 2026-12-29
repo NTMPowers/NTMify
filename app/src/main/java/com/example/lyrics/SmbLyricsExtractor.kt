@@ -83,7 +83,8 @@ object SmbLyricsExtractor {
     p += 4
     if (count < 0 || count > 4096) return null
 
-    var fallbackUnsynced: String? = null
+    var bestLyrics: String? = null
+    var bestRank = -1
     for (i in 0 until count) {
       if (p + 4 > data.size) break
       val len = readLeInt(data, p)
@@ -95,19 +96,27 @@ object SmbLyricsExtractor {
       if (eq > 0) {
         val key = entry.substring(0, eq).uppercase(Locale.ROOT)
         val value = entry.substring(eq + 1).trim()
-        if (value.isNotEmpty()) {
-          if (key == "SYNCEDLYRICS") return value
-          if (key == "LYRICS") {
-            if (LyricsParser.parse(value).isSynced) return value
-            if (fallbackUnsynced == null) fallbackUnsynced = value
-          } else if (key == "UNSYNCEDLYRICS" || key == "UNSYNCED LYRICS") {
-            if (fallbackUnsynced == null) fallbackUnsynced = value
+        if (value.isNotEmpty() &&
+          (key == "SYNCEDLYRICS" || key == "LYRICS" || key == "UNSYNCEDLYRICS" || key == "UNSYNCED LYRICS")
+        ) {
+          val rank = lyricsSyncRank(value) + if (key == "SYNCEDLYRICS") 1 else 0
+          if (rank > bestRank) {
+            bestRank = rank
+            bestLyrics = value
           }
         }
       }
     }
-    return fallbackUnsynced
+    return bestLyrics
   }
+
+  private fun lyricsSyncRank(text: String): Int =
+    when (LyricsParser.parse(text).syncLevel) {
+      LyricsSyncLevel.WORD_SYNCED -> 6
+      LyricsSyncLevel.MIXED_SYNCED -> 4
+      LyricsSyncLevel.LINE_SYNCED -> 2
+      LyricsSyncLevel.UNSYNCED -> 0
+    }
 
   private fun extractFromOgg(ds: MediaDataSource, fileSize: Long): String? {
     val bufLen = min(131_072L, fileSize).toInt()
@@ -151,7 +160,8 @@ object SmbLyricsExtractor {
       pos += if (majorVer == 4) extSize else (4 + extSize)
     }
 
-    var fallbackUslt: String? = null
+    var bestLyrics: String? = null
+    var bestRank = -1
     val frameHeaderSize = if (majorVer == 2) 6 else 10
 
     while (pos + frameHeaderSize <= limit) {
@@ -176,32 +186,41 @@ object SmbLyricsExtractor {
       if (frameId == "SYLT" || frameId == "SLT") {
         val frameBytes = readSlice(ds, pos.toLong(), frameSize, data)
         if (frameBytes != null) {
-          parseSyltFrame(frameBytes)?.let { return it }
+          parseSyltFrame(frameBytes)?.let { text ->
+            val rank = lyricsSyncRank(text) + 1
+            if (rank > bestRank) {
+              bestRank = rank
+              bestLyrics = text
+            }
+          }
         }
       } else if (frameId == "USLT" || frameId == "ULT") {
         val frameBytes = readSlice(ds, pos.toLong(), frameSize, data)
         if (frameBytes != null) {
           val text = parseUsltFrame(frameBytes)
           if (!text.isNullOrBlank()) {
-            if (LyricsParser.parse(text).isSynced) return text
-            if (fallbackUslt == null) fallbackUslt = text
+            val rank = lyricsSyncRank(text)
+            if (rank > bestRank) {
+              bestRank = rank
+              bestLyrics = text
+            }
           }
         }
       }
       pos += frameSize
     }
-    return fallbackUslt
+    return bestLyrics
   }
 
   private fun parseUsltFrame(frame: ByteArray): String? {
     if (frame.size < 5) return null
     val encoding = frame[0].toInt() and 0xFF
-    val charset = id3Charset(encoding, frame, 4)
     val isUtf16 = encoding == 1 || encoding == 2
     var p = 4 // skip encoding (1) + language (3)
     p = skipNullTerminated(frame, p, isUtf16)
     if (p >= frame.size) return null
-    return String(frame, p, frame.size - p, charset).trim('\u0000', ' ', '\r', '\n')
+    val charset = id3Charset(encoding, frame, p)
+    return String(frame, p, frame.size - p, charset).trim('\u0000', '\uFEFF', ' ', '\r', '\n')
   }
 
   private fun parseSyltFrame(frame: ByteArray): String? {
@@ -210,13 +229,35 @@ object SmbLyricsExtractor {
     val timeStampFormat = frame[4].toInt() and 0xFF // 2 == milliseconds
     if (timeStampFormat != 2) return null
     val isUtf16 = encoding == 1 || encoding == 2
-    val charset = id3Charset(encoding, frame, 6)
     var p = 6 // skip encoding(1) + lang(3) + format(1) + contentType(1)
     p = skipNullTerminated(frame, p, isUtf16) // skip content descriptor
+    if (p >= frame.size) return null
+    val charset = id3Charset(encoding, frame, p)
 
     val lrc = StringBuilder()
-    val currentLine = StringBuilder()
-    var currentLineTimeMs = -1L
+    val currentLinePieces = mutableListOf<Pair<Long, String>>()
+
+    fun flushLine() {
+      if (currentLinePieces.isEmpty()) return
+      val nonBlankText = currentLinePieces.joinToString("") { it.second }.trim('\u0000', '\uFEFF', ' ', '\t')
+      if (nonBlankText.isEmpty()) {
+        currentLinePieces.clear()
+        return
+      }
+      val lineTimeMs = currentLinePieces.first().first
+      val meaningfulPieces = currentLinePieces.filter { it.second.isNotEmpty() }
+      if (meaningfulPieces.size > 1) {
+        lrc.append(formatLrcBracketTimestamp(lineTimeMs))
+        meaningfulPieces.forEach { (pieceTimeMs, pieceText) ->
+          lrc.append(formatLrcAngleTimestamp(pieceTimeMs))
+          lrc.append(pieceText.trim('\u0000', '\uFEFF'))
+        }
+        lrc.append('\n')
+      } else {
+        appendLrcLine(lrc, lineTimeMs, nonBlankText)
+      }
+      currentLinePieces.clear()
+    }
 
     while (p < frame.size) {
       val textStart = p
@@ -227,35 +268,47 @@ object SmbLyricsExtractor {
       val timeMs = readBeInt(frame, p).toLong() and 0xFFFFFFFFL
       p += 4
 
-      if (currentLineTimeMs < 0L) currentLineTimeMs = timeMs
       if (piece.contains('\n') || piece.contains('\r')) {
-        val parts = piece.split('\n', '\r')
+        val normalized = piece.replace("\r\n", "\n").replace('\r', '\n')
+        val parts = normalized.split('\n')
         parts.forEachIndexed { idx, part ->
-          currentLine.append(part)
+          if (part.isNotEmpty()) {
+            currentLinePieces.add(timeMs to part)
+          }
           if (idx < parts.lastIndex) {
-            appendLrcLine(lrc, currentLineTimeMs, currentLine.toString())
-            currentLine.setLength(0)
-            currentLineTimeMs = timeMs
+            flushLine()
           }
         }
-      } else {
-        currentLine.append(piece)
+      } else if (piece.isNotEmpty()) {
+        currentLinePieces.add(timeMs to piece)
       }
     }
-    if (currentLine.isNotEmpty() && currentLineTimeMs >= 0L) {
-      appendLrcLine(lrc, currentLineTimeMs, currentLine.toString())
-    }
+    flushLine()
     return lrc.toString().takeIf { it.isNotBlank() }
+  }
+
+  private fun formatLrcBracketTimestamp(timeMs: Long): String {
+    val totalSec = timeMs / 1000L
+    val min = totalSec / 60L
+    val sec = totalSec % 60L
+    val cs = (timeMs % 1000L) / 10L
+    return String.format(Locale.US, "[%02d:%02d.%02d]", min, sec, cs)
+  }
+
+  private fun formatLrcAngleTimestamp(timeMs: Long): String {
+    val totalSec = timeMs / 1000L
+    val min = totalSec / 60L
+    val sec = totalSec % 60L
+    val cs = (timeMs % 1000L) / 10L
+    return String.format(Locale.US, "<%02d:%02d.%02d>", min, sec, cs)
   }
 
   private fun appendLrcLine(sb: StringBuilder, timeMs: Long, text: String) {
     val clean = text.trim()
     if (clean.isEmpty()) return
-    val totalSec = timeMs / 1000L
-    val min = totalSec / 60L
-    val sec = totalSec % 60L
-    val cs = (timeMs % 1000L) / 10L
-    sb.append(String.format(Locale.US, "[%02d:%02d.%02d]%s\n", min, sec, cs, clean))
+    sb.append(formatLrcBracketTimestamp(timeMs))
+    sb.append(clean)
+    sb.append('\n')
   }
 
   private fun extractFromMp4(ds: MediaDataSource, fileSize: Long): String? {

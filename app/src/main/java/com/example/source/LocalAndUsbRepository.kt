@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -19,6 +20,9 @@ import androidx.core.content.ContextCompat
 import com.example.data.PlaylistRepository
 import com.example.data.SourceType
 import com.example.data.TrackEntity
+import com.example.lyrics.LyricsParser
+import com.example.lyrics.LyricsSyncLevel
+import com.example.lyrics.SmbLyricsExtractor
 import com.example.smb.DeduplicationResult
 import com.example.smb.DiffScanResult
 import com.example.smb.FolderScanTarget
@@ -30,6 +34,7 @@ import com.example.smb.TrackDeduplicator
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Collections
@@ -66,10 +71,6 @@ class LocalAndUsbRepository(private val context: Context) {
 
   private val artworkDir: File by lazy {
     File(context.filesDir, "artwork").apply { mkdirs() }
-  }
-
-  private val lyricsDir: File by lazy {
-    File(context.filesDir, "lyrics").apply { mkdirs() }
   }
 
   private val coverHashCache: MutableMap<String, String> =
@@ -484,7 +485,6 @@ class LocalAndUsbRepository(private val context: Context) {
                   )
                 )
                 val entries = dir.listFiles() ?: continue
-                val lrcByStem = HashMap<String, File>()
                 var coverFile: File? = null
                 val audioFiles = mutableListOf<File>()
                 val subdirs = mutableListOf<File>()
@@ -494,8 +494,6 @@ class LocalAndUsbRepository(private val context: Context) {
                   when {
                     entry.isDirectory -> subdirs.add(entry)
                     SmbRepository.isSupportedAudio(name) -> audioFiles.add(entry)
-                    name.lowercase(Locale.ROOT).endsWith(".lrc") ->
-                      lrcByStem[name.substringBeforeLast('.').lowercase(Locale.ROOT)] = entry
                     coverFile == null && SmbRepository.isCoverImage(name) -> coverFile = entry
                   }
                 }
@@ -511,8 +509,6 @@ class LocalAndUsbRepository(private val context: Context) {
                     } else {
                       audio.absolutePath
                     }
-                  val stem = audio.name.substringBeforeLast('.').lowercase(Locale.ROOT)
-                  val sidecarLrc = lrcByStem[stem]?.let { cacheLocalLyrics(target.sourceId, relFromVol, it) }
                   val cand =
                     extractFromLocalFile(
                       file = audio,
@@ -522,7 +518,6 @@ class LocalAndUsbRepository(private val context: Context) {
                       relativePath = relFromVol,
                       sourceFolderKey = target.folderKey,
                       folderFallbackArt = folderArt,
-                      sidecarLyricsPath = sidecarLrc,
                       isSingleFile = false,
                     )
                   candidates.add(cand)
@@ -604,11 +599,13 @@ class LocalAndUsbRepository(private val context: Context) {
     existingTracks: List<TrackEntity>,
     excludedFileKeys: Set<String>,
     legacyExcludedKeysToClassify: Set<String> = emptySet(),
+    refreshExisting: Boolean = false,
     onProgress: (newFound: Int, missingFound: Int) -> Unit = { _, _ -> },
   ): DiffScanResult =
     withContext(Dispatchers.IO) {
       val localTargets = targets.filter { it.sourceType != SourceType.SMB }
       if (localTargets.isEmpty()) return@withContext DiffScanResult()
+      if (refreshExisting) coverHashCache.clear()
 
       val existingFileKeys = existingTracks.mapTo(HashSet()) { PlaylistRepository.buildTrackFileKey(it) }
       val knownDedupeKeys = existingTracks.mapTo(HashSet()) { TrackDeduplicator.buildDedupeKey(it) }
@@ -616,12 +613,17 @@ class LocalAndUsbRepository(private val context: Context) {
       val confirmedManualExcludedKeys = HashSet<String>()
       val existingByFolder = existingTracks.groupBy { it.sourceFolderKey }
       val newCandidates = mutableListOf<ScannedTrackCandidate>()
+      val updatedCandidates = mutableListOf<ScannedTrackCandidate>()
       val missingTrackIds = HashSet<Long>()
       val listedFolderKeys = HashSet<String>()
       val volumes = listStorageVolumes()
 
       fun acceptCandidate(candidate: ScannedTrackCandidate) {
         val fileKey = PlaylistRepository.buildTrackFileKey(candidate)
+        if (refreshExisting && fileKey in existingFileKeys) {
+          updatedCandidates.add(candidate)
+          return
+        }
         val dedupeKey = TrackDeduplicator.buildDedupeKey(candidate)
         if (fileKey in legacyExcludedKeysToClassify) {
           if (dedupeKey in knownDedupeKeys) {
@@ -644,11 +646,13 @@ class LocalAndUsbRepository(private val context: Context) {
         val folderKey = target.folderKey
 
         if (target.isSingleFile) {
-          val candidate = scanSingleFileTarget(target, vol)
+          val candidate = scanSingleFileTarget(target, vol, forceOverwriteArtwork = refreshExisting)
           if (candidate != null) {
             listedFolderKeys.add(folderKey)
             val key = PlaylistRepository.buildTrackFileKey(candidate)
-            if (key !in existingFileKeys && (key !in excludedFileKeys || key in legacyExcludedKeysToClassify)) {
+            if ((refreshExisting && key in existingFileKeys) ||
+              (key !in existingFileKeys && (key !in excludedFileKeys || key in legacyExcludedKeysToClassify))
+            ) {
               acceptCandidate(candidate)
             }
           } else if (vol?.isMounted == true || target.relativePath.startsWith("content://")) {
@@ -675,6 +679,7 @@ class LocalAndUsbRepository(private val context: Context) {
               excludedFileKeys = excludedFileKeys,
               legacyExcludedKeysToClassify = legacyExcludedKeysToClassify,
               seenFileKeys = seenFileKeys,
+              refreshExisting = refreshExisting,
               onCandidate = ::acceptCandidate,
             )
           if (listed) didListCleanly = true
@@ -721,25 +726,21 @@ class LocalAndUsbRepository(private val context: Context) {
                       )
                     seenFileKeys.add(fileKey)
                     if (
-                      fileKey !in existingFileKeys &&
-                        (fileKey !in excludedFileKeys || fileKey in legacyExcludedKeysToClassify)
+                      (refreshExisting && fileKey in existingFileKeys) ||
+                        (fileKey !in existingFileKeys &&
+                          (fileKey !in excludedFileKeys || fileKey in legacyExcludedKeysToClassify))
                     ) {
                       newAudioFiles.add(entry to relFromVol)
                     }
                   }
-                  name.lowercase(Locale.ROOT).endsWith(".lrc") ->
-                    lrcByStem[name.substringBeforeLast('.').lowercase(Locale.ROOT)] = entry
                   coverFile == null && SmbRepository.isCoverImage(name) -> coverFile = entry
                 }
               }
               subdirs.sortBy { it.name.lowercase(Locale.ROOT) }
               queue.addAll(subdirs)
               if (newAudioFiles.isNotEmpty()) {
-                val folderArt = coverFile?.let { cacheLocalCover(it) }
+                val folderArt = coverFile?.let { cacheLocalCover(it, forceOverwrite = refreshExisting) }
                 for ((audio, relFromVol) in newAudioFiles) {
-                  val stem = audio.name.substringBeforeLast('.').lowercase(Locale.ROOT)
-                  val sidecarLrc =
-                    lrcByStem[stem]?.let { cacheLocalLyrics(target.sourceId, relFromVol, it) }
                   acceptCandidate(
                     extractFromLocalFile(
                       file = audio,
@@ -749,8 +750,8 @@ class LocalAndUsbRepository(private val context: Context) {
                       relativePath = relFromVol,
                       sourceFolderKey = folderKey,
                       folderFallbackArt = folderArt,
-                      sidecarLyricsPath = sidecarLrc,
                       isSingleFile = false,
+                      forceOverwriteArtwork = refreshExisting,
                     )
                   )
                 }
@@ -778,6 +779,7 @@ class LocalAndUsbRepository(private val context: Context) {
                   excludedFileKeys = excludedFileKeys,
                   legacyExcludedKeysToClassify = legacyExcludedKeysToClassify,
                   seenFileKeys = seenFileKeys,
+                  refreshExisting = refreshExisting,
                   onCandidate = ::acceptCandidate,
                 )
               if (listed) didListCleanly = true
@@ -802,7 +804,9 @@ class LocalAndUsbRepository(private val context: Context) {
           for (cand in tempCandidates) {
             val key = PlaylistRepository.buildTrackFileKey(cand)
             seenFileKeys.add(key)
-            if (key !in existingFileKeys && (key !in excludedFileKeys || key in legacyExcludedKeysToClassify)) {
+            if ((refreshExisting && key in existingFileKeys) ||
+              (key !in existingFileKeys && (key !in excludedFileKeys || key in legacyExcludedKeysToClassify))
+            ) {
               acceptCandidate(cand)
             }
           }
@@ -824,6 +828,7 @@ class LocalAndUsbRepository(private val context: Context) {
 
       DiffScanResult(
         newCandidates = newCandidates,
+        updatedCandidates = updatedCandidates,
         missingTrackIds = missingTrackIds,
         listedFolderKeys = listedFolderKeys,
         skippedDuplicateKeys = skippedDuplicateKeys,
@@ -839,6 +844,7 @@ class LocalAndUsbRepository(private val context: Context) {
     excludedFileKeys: Set<String>,
     legacyExcludedKeysToClassify: Set<String> = emptySet(),
     seenFileKeys: MutableSet<String>,
+    refreshExisting: Boolean = false,
     onCandidate: (ScannedTrackCandidate) -> Unit,
   ): Boolean {
     val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return false
@@ -894,8 +900,9 @@ class LocalAndUsbRepository(private val context: Context) {
                     )
                   seenFileKeys.add(fileKey)
                   if (
-                    fileKey !in existingFileKeys &&
-                      (fileKey !in excludedFileKeys || fileKey in legacyExcludedKeysToClassify)
+                    (refreshExisting && fileKey in existingFileKeys) ||
+                      (fileKey !in existingFileKeys &&
+                        (fileKey !in excludedFileKeys || fileKey in legacyExcludedKeysToClassify))
                   ) {
                     newAudioEntries.add(Triple(childId, name, size))
                   }
@@ -913,21 +920,15 @@ class LocalAndUsbRepository(private val context: Context) {
       if (newAudioEntries.isNotEmpty()) {
         val folderArt =
           coverDocId?.let {
-            cacheContentCover(DocumentsContract.buildDocumentUriUsingTree(treeUri, it))
+            cacheContentCover(
+              DocumentsContract.buildDocumentUriUsingTree(treeUri, it),
+              forceOverwrite = refreshExisting,
+            )
           }
         for ((audioDocId, name, size) in newAudioEntries) {
           currentCoroutineContext().ensureActive()
           val audioUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, audioDocId)
           val audioRel = if (relDir.isBlank()) name else "$relDir/$name"
-          val stem = name.substringBeforeLast('.').lowercase(Locale.ROOT)
-          val sidecarLyrics =
-            lrcByStem[stem]?.let { lrcDocId ->
-              cacheContentLyrics(
-                target.sourceId,
-                audioRel,
-                DocumentsContract.buildDocumentUriUsingTree(treeUri, lrcDocId),
-              )
-            }
           onCandidate(
             extractFromContentUri(
               uri = audioUri,
@@ -939,8 +940,8 @@ class LocalAndUsbRepository(private val context: Context) {
               relativePath = audioRel,
               sourceFolderKey = target.folderKey,
               folderFallbackArt = folderArt,
-              sidecarLyricsPath = sidecarLyrics,
               isSingleFile = false,
+              forceOverwriteArtwork = refreshExisting,
             )
           )
         }
@@ -1007,6 +1008,7 @@ class LocalAndUsbRepository(private val context: Context) {
   private fun scanSingleFileTarget(
     target: FolderScanTarget,
     vol: StorageVolumeInfo?,
+    forceOverwriteArtwork: Boolean = false,
   ): ScannedTrackCandidate? {
     // Direct content:// URI picked via SAF OpenDocument
     if (target.relativePath.startsWith("content://")) {
@@ -1023,6 +1025,7 @@ class LocalAndUsbRepository(private val context: Context) {
         relativePath = target.relativePath,
         sourceFolderKey = target.folderKey,
         isSingleFile = true,
+        forceOverwriteArtwork = forceOverwriteArtwork,
       )
     }
 
@@ -1030,11 +1033,6 @@ class LocalAndUsbRepository(private val context: Context) {
     if (!mountPath.isNullOrBlank()) {
       val file = File(mountPath, target.relativePath.replace('\\', '/').trimStart('/'))
       if (file.exists() && file.isFile) {
-        val sidecar = File(file.parentFile, file.nameWithoutExtension + ".lrc")
-        val sidecarPath =
-          if (sidecar.exists() && sidecar.isFile) {
-            cacheLocalLyrics(target.sourceId, target.relativePath, sidecar)
-          } else null
         return extractFromLocalFile(
           file = file,
           sourceType = target.sourceType,
@@ -1043,8 +1041,8 @@ class LocalAndUsbRepository(private val context: Context) {
           relativePath = target.relativePath.replace('\\', '/').trimStart('/'),
           sourceFolderKey = target.folderKey,
           folderFallbackArt = null,
-          sidecarLyricsPath = sidecarPath,
           isSingleFile = true,
+          forceOverwriteArtwork = forceOverwriteArtwork,
         )
       }
     }
@@ -1069,6 +1067,7 @@ class LocalAndUsbRepository(private val context: Context) {
         relativePath = target.relativePath.replace('\\', '/').trimStart('/'),
         sourceFolderKey = target.folderKey,
         isSingleFile = true,
+        forceOverwriteArtwork = forceOverwriteArtwork,
       )
     }
     return null
@@ -1153,12 +1152,6 @@ class LocalAndUsbRepository(private val context: Context) {
         currentCoroutineContext().ensureActive()
         val audioUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, audioDocId)
         val audioRel = if (relDir.isBlank()) name else "$relDir/$name"
-        val stem = name.substringBeforeLast('.').lowercase(Locale.ROOT)
-        val sidecarLyrics =
-          lrcByStem[stem]?.let { lrcDocId ->
-            val lrcUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, lrcDocId)
-            cacheContentLyrics(target.sourceId, audioRel, lrcUri)
-          }
 
         val cand =
           extractFromContentUri(
@@ -1171,7 +1164,6 @@ class LocalAndUsbRepository(private val context: Context) {
             relativePath = audioRel,
             sourceFolderKey = target.folderKey,
             folderFallbackArt = folderArt,
-            sidecarLyricsPath = sidecarLyrics,
             isSingleFile = false,
           )
         candidates.add(cand)
@@ -1198,8 +1190,8 @@ class LocalAndUsbRepository(private val context: Context) {
     relativePath: String,
     sourceFolderKey: String,
     folderFallbackArt: String?,
-    sidecarLyricsPath: String?,
     isSingleFile: Boolean,
+    forceOverwriteArtwork: Boolean = false,
   ): ScannedTrackCandidate {
     var rawTitle: String? = null
     var rawArtist: String? = null
@@ -1226,7 +1218,7 @@ class LocalAndUsbRepository(private val context: Context) {
           } else {
             "local:$sourceId/$relativePath"
           }
-        embeddedArtPath = saveCompressedArtwork(artKey, pic)
+        embeddedArtPath = saveCompressedArtwork(artKey, pic, forceOverwrite = forceOverwriteArtwork)
       }
     } catch (_: Throwable) {
     } finally {
@@ -1255,7 +1247,7 @@ class LocalAndUsbRepository(private val context: Context) {
       fileSizeBytes = file.length(),
       artworkPath = embeddedArtPath ?: folderFallbackArt,
       sourceFolderKey = sourceFolderKey,
-      lyricsPath = sidecarLyricsPath,
+      lyricsPath = null,
       sourceType = sourceType,
       sourceId = sourceId,
       fallbackHost = "",
@@ -1273,8 +1265,8 @@ class LocalAndUsbRepository(private val context: Context) {
     relativePath: String,
     sourceFolderKey: String,
     folderFallbackArt: String? = null,
-    sidecarLyricsPath: String? = null,
     isSingleFile: Boolean = false,
+    forceOverwriteArtwork: Boolean = false,
   ): ScannedTrackCandidate {
     var rawTitle: String? = null
     var rawArtist: String? = null
@@ -1301,7 +1293,7 @@ class LocalAndUsbRepository(private val context: Context) {
           } else {
             "saf:$sourceId/$relativePath"
           }
-        embeddedArtPath = saveCompressedArtwork(artKey, pic)
+        embeddedArtPath = saveCompressedArtwork(artKey, pic, forceOverwrite = forceOverwriteArtwork)
       }
     } catch (_: Throwable) {
     } finally {
@@ -1330,7 +1322,7 @@ class LocalAndUsbRepository(private val context: Context) {
       fileSizeBytes = sizeBytes,
       artworkPath = embeddedArtPath ?: folderFallbackArt,
       sourceFolderKey = sourceFolderKey,
-      lyricsPath = sidecarLyricsPath,
+      lyricsPath = null,
       sourceType = sourceType,
       sourceId = sourceId,
       fallbackHost = "",
@@ -1722,58 +1714,214 @@ class LocalAndUsbRepository(private val context: Context) {
     return candidates.firstOrNull { it.exists() && it.isDirectory && it.canRead() }?.absolutePath
   }
 
-  private fun cacheLocalCover(file: File): String? =
+  private fun cacheLocalCover(file: File, forceOverwrite: Boolean = false): String? =
     runCatching {
       if (file.length() in 1..8_000_000L) {
-        saveCompressedArtwork("local_cover:${file.absolutePath}", file.readBytes())
+        saveCompressedArtwork("local_cover:${file.absolutePath}", file.readBytes(), forceOverwrite = forceOverwrite)
       } else null
     }.getOrNull()
 
-  private fun cacheContentCover(uri: Uri): String? =
+  private fun cacheContentCover(uri: Uri, forceOverwrite: Boolean = false): String? =
     runCatching {
       context.contentResolver.openInputStream(uri)?.use { input ->
         val bytes = input.readBytes()
-        if (bytes.size in 1..8_000_000) saveCompressedArtwork("saf_cover:$uri", bytes) else null
-      }
-    }.getOrNull()
-
-  private fun cacheLocalLyrics(sourceId: String, relativePath: String, file: File): String? =
-    runCatching {
-      if (file.length() in 1..512_000L) {
-        val text = file.readText(StandardCharsets.UTF_8)
-        if (text.isNotBlank()) saveLyricsText("local:$sourceId/$relativePath", text) else null
-      } else null
-    }.getOrNull()
-
-  private fun cacheContentLyrics(sourceId: String, relativePath: String, uri: Uri): String? =
-    runCatching {
-      context.contentResolver.openInputStream(uri)?.use { input ->
-        val bytes = input.readBytes()
-        if (bytes.size in 1..512_000) {
-          val text = String(bytes, StandardCharsets.UTF_8)
-          if (text.isNotBlank()) saveLyricsText("saf:$sourceId/$relativePath", text) else null
+        if (bytes.size in 1..8_000_000) {
+          saveCompressedArtwork("saf_cover:$uri", bytes, forceOverwrite = forceOverwrite)
         } else null
       }
     }.getOrNull()
 
-  private fun saveLyricsText(cacheKey: String, text: String): String? {
-    val targetFile = File(lyricsDir, "${sha256(cacheKey)}.lrc")
-    return try {
-      targetFile.writeText(text, StandardCharsets.UTF_8)
-      targetFile.absolutePath
-    } catch (_: Throwable) {
-      null
+  /**
+   * Reads sidecar .lrc and/or embedded lyrics fresh into memory for the active local or USB track.
+   * Never writes lyrics permanently to disk.
+   */
+  suspend fun loadLyricsTextForTrack(track: TrackEntity): String? =
+    withContext(Dispatchers.IO) {
+      if (track.parsedSourceType == SourceType.SMB) return@withContext null
+      val uri = resolvePlayableUri(track) ?: return@withContext null
+      var bestText: String? = null
+      var bestRank = -1
+
+      fun consider(candidate: String?) {
+        if (candidate.isNullOrBlank()) return
+        val rank = lyricsSyncRank(candidate)
+        if (rank > bestRank) {
+          bestRank = rank
+          bestText = candidate
+        }
+      }
+
+      if (ContentResolver.SCHEME_FILE.equals(uri.scheme, ignoreCase = true)) {
+        val file = uri.path?.let { File(it) }
+        if (file != null && file.exists() && file.canRead()) {
+          // 1. Sidecar .lrc next to the audio file
+          val sidecar = File(file.parentFile, file.nameWithoutExtension + ".lrc")
+          if (sidecar.exists() && sidecar.isFile && sidecar.length() in 1..512_000L) {
+            consider(readFileTextAuto(sidecar))
+          }
+          // 2. Embedded tags inside the audio file
+          if (bestRank < lyricsSyncRankValue(LyricsSyncLevel.WORD_SYNCED)) {
+            runCatching {
+              RandomAccessFile(file, "r").use { raf ->
+                val ds = RandomAccessFileMediaDataSource(raf)
+                consider(SmbLyricsExtractor.extractEmbeddedLyrics(ds, track.fileName))
+              }
+            }
+          }
+        }
+      } else if (ContentResolver.SCHEME_CONTENT.equals(uri.scheme, ignoreCase = true)) {
+        // 1. Sidecar .lrc inside persisted SAF tree if available
+        consider(readSafSidecarLyrics(track))
+        // 2. Embedded tags via ParcelFileDescriptor
+        if (bestRank < lyricsSyncRankValue(LyricsSyncLevel.WORD_SYNCED)) {
+          runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+              val size = pfd.statSize
+              if (size > 0L) {
+                java.io.FileInputStream(pfd.fileDescriptor).use { fis ->
+                  val ds = FileChannelMediaDataSource(fis.channel, size)
+                  consider(SmbLyricsExtractor.extractEmbeddedLyrics(ds, track.fileName))
+                }
+              }
+            }
+          }
+        }
+      }
+      bestText
+    }
+
+  private fun readSafSidecarLyrics(track: TrackEntity): String? {
+    val normRel = track.relativePath.replace('\\', '/').trimStart('/')
+    val dotIdx = normRel.lastIndexOf('.')
+    if (dotIdx <= 0) return null
+    val lrcRel = normRel.substring(0, dotIdx) + ".lrc"
+    val parentRel = lrcRel.substringBeforeLast('/', "")
+    val lrcName = lrcRel.substringAfterLast('/')
+
+    val vol = listStorageVolumes().firstOrNull { it.sourceId.equals(track.sourceId, ignoreCase = true) }
+    val treeUriStr = vol?.persistedTreeUri ?: return null
+    return runCatching {
+      val treeUri = Uri.parse(treeUriStr)
+      val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+      val parentDocId =
+        if (parentRel.isBlank()) rootDocId
+        else resolveSafChildDocId(treeUri, rootDocId, parentRel) ?: return@runCatching null
+      val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+      var lrcDocId: String? = null
+      context.contentResolver.query(
+        childrenUri,
+        arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+        null,
+        null,
+        null,
+      )?.use { cursor ->
+        while (cursor.moveToNext()) {
+          val name = cursor.getString(1) ?: continue
+          if (name.equals(lrcName, ignoreCase = true)) {
+            lrcDocId = cursor.getString(0)
+            break
+          }
+        }
+      }
+      val docId = lrcDocId ?: return@runCatching null
+      val lrcUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+      context.contentResolver.openInputStream(lrcUri)?.use { input ->
+        val bytes = input.readBytes()
+        if (bytes.size in 1..512_000) decodeTextAuto(bytes, bytes.size).takeIf { it.isNotBlank() }
+        else null
+      }
+    }.getOrNull()
+  }
+
+  private fun readFileTextAuto(file: File): String? =
+    runCatching {
+      val bytes = file.readBytes()
+      if (bytes.isEmpty()) null else decodeTextAuto(bytes, bytes.size).takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+  private fun decodeTextAuto(bytes: ByteArray, length: Int): String {
+    if (length >= 2) {
+      val b0 = bytes[0].toInt() and 0xFF
+      val b1 = bytes[1].toInt() and 0xFF
+      if (b0 == 0xFF && b1 == 0xFE) {
+        return String(bytes, 2, length - 2, StandardCharsets.UTF_16LE)
+      }
+      if (b0 == 0xFE && b1 == 0xFF) {
+        return String(bytes, 2, length - 2, StandardCharsets.UTF_16BE)
+      }
+    }
+    if (length >= 3 &&
+      (bytes[0].toInt() and 0xFF) == 0xEF &&
+      (bytes[1].toInt() and 0xFF) == 0xBB &&
+      (bytes[2].toInt() and 0xFF) == 0xBF
+    ) {
+      return String(bytes, 3, length - 3, StandardCharsets.UTF_8)
+    }
+    return String(bytes, 0, length, StandardCharsets.UTF_8)
+  }
+
+  private fun lyricsSyncRank(text: String): Int =
+    lyricsSyncRankValue(LyricsParser.parse(text).syncLevel)
+
+  private fun lyricsSyncRankValue(level: LyricsSyncLevel): Int =
+    when (level) {
+      LyricsSyncLevel.WORD_SYNCED -> 3
+      LyricsSyncLevel.MIXED_SYNCED -> 2
+      LyricsSyncLevel.LINE_SYNCED -> 1
+      LyricsSyncLevel.UNSYNCED -> 0
+    }
+
+  private class RandomAccessFileMediaDataSource(
+    private val raf: RandomAccessFile,
+  ) : MediaDataSource() {
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+      if (size <= 0) return 0
+      val len = raf.length()
+      if (position >= len) return -1
+      raf.seek(position)
+      val toRead = minOf(size.toLong(), len - position).toInt()
+      return raf.read(buffer, offset, toRead)
+    }
+
+    override fun getSize(): Long = raf.length()
+
+    override fun close() {
+      // Closed by caller
     }
   }
 
-  private fun saveCompressedArtwork(cacheKey: String, rawBytes: ByteArray): String? {
+  private class FileChannelMediaDataSource(
+    private val channel: java.nio.channels.FileChannel,
+    private val fileSize: Long,
+  ) : MediaDataSource() {
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+      if (size <= 0) return 0
+      if (position >= fileSize) return -1
+      val byteBuf = java.nio.ByteBuffer.wrap(buffer, offset, minOf(size.toLong(), fileSize - position).toInt())
+      return channel.read(byteBuf, position)
+    }
+
+    override fun getSize(): Long = fileSize
+
+    override fun close() {
+      // Closed by caller
+    }
+  }
+
+  private fun saveCompressedArtwork(
+    cacheKey: String,
+    rawBytes: ByteArray,
+    forceOverwrite: Boolean = false,
+  ): String? {
     val crc = CRC32().apply { update(rawBytes) }.value
     val contentSig = "${rawBytes.size}:$crc"
-    coverHashCache[contentSig]?.let { cached ->
-      if (File(cached).exists()) return cached
+    if (!forceOverwrite) {
+      coverHashCache[contentSig]?.let { cached ->
+        if (File(cached).exists()) return cached
+      }
     }
     val targetFile = File(artworkDir, "${sha256(cacheKey)}.jpg")
-    if (targetFile.exists()) {
+    if (!forceOverwrite && targetFile.exists()) {
       coverHashCache[contentSig] = targetFile.absolutePath
       return targetFile.absolutePath
     }
@@ -1795,7 +1943,14 @@ class LocalAndUsbRepository(private val context: Context) {
       bitmap.recycle()
       val tempFile = File(artworkDir, "${targetFile.name}.${Thread.currentThread().id}.tmp")
       FileOutputStream(tempFile).use { it.write(outStream.toByteArray()) }
-      if (!targetFile.exists()) tempFile.renameTo(targetFile) else tempFile.delete()
+      if (forceOverwrite || !targetFile.exists()) {
+        if (!tempFile.renameTo(targetFile)) {
+          targetFile.delete()
+          tempFile.renameTo(targetFile)
+        }
+      } else {
+        tempFile.delete()
+      }
       coverHashCache[contentSig] = targetFile.absolutePath
       targetFile.absolutePath
     } catch (_: Throwable) {

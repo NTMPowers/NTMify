@@ -535,7 +535,7 @@ private fun NowPlayingStage(
               artworkPath = track?.artworkPath,
               contentDescription = track?.album ?: "Album art",
               cornerRadius = 16.dp,
-              modifier = Modifier.fillMaxSize(),
+              modifier = Modifier.fillMaxSize().testTag("hero_artwork"),
             )
           }
         }
@@ -550,6 +550,7 @@ private fun NowPlayingStage(
         TrackInfoCard(
           track = track,
           audioFormat = playback.audioFormat?.takeIf { it.trackId == track.id },
+          lyricsFlow = lyricsFlow,
           isUnavailable = track.id in uiState.unavailableTrackIds,
           focusRequester = infoCardFocusRequester,
           onDismiss = { closeTrackInfo(focusInfoCardOnOpen) },
@@ -853,11 +854,13 @@ internal fun formatTrackLocation(track: TrackEntity): String {
 private fun TrackInfoCard(
   track: TrackEntity,
   audioFormat: AudioFormatInfo?,
+  lyricsFlow: StateFlow<ParsedLyrics>,
   isUnavailable: Boolean,
   focusRequester: FocusRequester,
   onDismiss: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val lyrics by lyricsFlow.collectAsStateWithLifecycle()
   val locationText = formatTrackLocation(track)
   val codecText = formatAudioCodec(track.fileName, audioFormat)
   val sizeText =
@@ -931,7 +934,10 @@ private fun TrackInfoCard(
       InfoRow(label = "Size", value = sizeText)
       InfoRow(label = "File", value = track.fileName)
       InfoRow(label = "Location", value = locationText)
-      InfoRow(label = "Lyrics", value = if (!track.lyricsPath.isNullOrBlank()) "Yes" else "None")
+      InfoRow(
+        label = "Lyrics",
+        value = if (lyrics.lines.isNotEmpty()) lyrics.syncLevel.label else "None",
+      )
     }
   }
 }
@@ -1079,7 +1085,7 @@ private fun CompactNowPlayingStage(
                   artworkPath = track?.artworkPath,
                   contentDescription = track?.album ?: "Album art",
                   cornerRadius = 20.dp,
-                  modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp),
+                  modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp).testTag("hero_artwork"),
                 )
               }
             }
@@ -1228,6 +1234,7 @@ private fun CompactNowPlayingStage(
           TrackInfoCard(
             track = track,
             audioFormat = playback.audioFormat?.takeIf { it.trackId == track.id },
+            lyricsFlow = lyricsFlow,
             isUnavailable = track.id in uiState.unavailableTrackIds,
             focusRequester = infoCardFocusRequester,
             onDismiss = { onSetShowTrackInfo(false, false) },

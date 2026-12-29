@@ -8,6 +8,8 @@ import android.net.Uri
 import com.example.data.PlaylistRepository
 import com.example.data.SourceType
 import com.example.data.TrackEntity
+import com.example.lyrics.LyricsParser
+import com.example.lyrics.LyricsSyncLevel
 import com.example.lyrics.SmbLyricsExtractor
 import com.example.source.LocalAndUsbRepository
 import com.example.source.SourceConfig
@@ -103,6 +105,7 @@ data class ScanProgress(
 
 data class DiffScanResult(
   val newCandidates: List<ScannedTrackCandidate> = emptyList(),
+  val updatedCandidates: List<ScannedTrackCandidate> = emptyList(),
   val missingTrackIds: Set<Long> = emptySet(),
   val listedFolderKeys: Set<String> = emptySet(),
   val skippedDuplicateKeys: Set<String> = emptySet(),
@@ -165,10 +168,6 @@ class SmbRepository(private val context: Context) {
 
   private val artworkDir: File by lazy {
     File(context.filesDir, "artwork").apply { mkdirs() }
-  }
-
-  private val lyricsDir: File by lazy {
-    File(context.filesDir, "lyrics").apply { mkdirs() }
   }
 
   fun setCredentials(host: String, credentials: SmbCredentials) {
@@ -457,10 +456,6 @@ class SmbRepository(private val context: Context) {
                           } catch (_: Exception) {
                             continue
                           }
-                        val parentDir = normFile.substringBeforeLast('\\', "")
-                        val stem = normFile.substringAfterLast('\\').substringBeforeLast('.')
-                        val sidecarCandidate =
-                          if (parentDir.isEmpty()) "$stem.lrc" else "$parentDir\\$stem.lrc"
                         val candidate =
                           extractTrackCandidate(
                             diskShare = diskShare,
@@ -470,7 +465,6 @@ class SmbRepository(private val context: Context) {
                             filePath = normFile,
                             sizeBytes = info.endOfFile,
                             folderFallbackArt = null,
-                            sidecarLrcPath = sidecarCandidate,
                             sourceFolderKey = folderKey,
                             fallbackHost = target.fallbackHost,
                             isSingleFile = true,
@@ -513,7 +507,6 @@ class SmbRepository(private val context: Context) {
 
                         val subdirs = mutableListOf<String>()
                         val audioEntries = mutableListOf<Pair<String, Long>>()
-                        val lrcByStem = HashMap<String, String>()
                         var folderCoverPath: String? = null
 
                         for (entry in entries) {
@@ -527,9 +520,6 @@ class SmbRepository(private val context: Context) {
                             subdirs.add(childPath)
                           } else if (isSupportedAudio(name)) {
                             audioEntries.add(childPath to entry.endOfFile)
-                          } else if (name.lowercase(Locale.ROOT).endsWith(".lrc")) {
-                            val stem = name.substringBeforeLast('.').lowercase(Locale.ROOT)
-                            lrcByStem[stem] = childPath
                           } else if (folderCoverPath == null && isCoverImage(name)) {
                             folderCoverPath = childPath
                           }
@@ -553,9 +543,6 @@ class SmbRepository(private val context: Context) {
                                   async(Dispatchers.IO) {
                                     scanSemaphore.withPermit {
                                       currentCoroutineContext().ensureActive()
-                                      val audioName = filePath.substringAfterLast('\\')
-                                      val stem = audioName.substringBeforeLast('.').lowercase(Locale.ROOT)
-                                      val sidecarLrc = lrcByStem[stem]
                                       val candidate =
                                         extractTrackCandidate(
                                           diskShare = diskShare,
@@ -565,7 +552,6 @@ class SmbRepository(private val context: Context) {
                                           filePath = filePath,
                                           sizeBytes = sizeBytes,
                                           folderFallbackArt = cachedFolderArtPath,
-                                          sidecarLrcPath = sidecarLrc,
                                           sourceFolderKey = folderKey,
                                           fallbackHost = target.fallbackHost,
                                           isSingleFile = false,
@@ -625,17 +611,20 @@ class SmbRepository(private val context: Context) {
     excludedFileKeys: Set<String>,
     maxConcurrency: Int = 2,
     legacyExcludedKeysToClassify: Set<String> = emptySet(),
+    refreshExisting: Boolean = false,
     onProgress: (newFound: Int, missingFound: Int) -> Unit = { _, _ -> },
   ): DiffScanResult =
     withContext(Dispatchers.IO) {
       val smbTargets = targets.filter { it.sourceType == SourceType.SMB }
       if (smbTargets.isEmpty()) return@withContext DiffScanResult()
+      if (refreshExisting) coverHashCache.clear()
 
       val existingFileKeys = existingTracks.mapTo(HashSet()) { PlaylistRepository.buildTrackFileKey(it) }
       val knownDedupeKeys = existingTracks.mapTo(HashSet()) { TrackDeduplicator.buildDedupeKey(it) }
       val skippedDuplicateKeys = HashSet<String>()
       val confirmedManualExcludedKeys = HashSet<String>()
       val newCandidates = mutableListOf<ScannedTrackCandidate>()
+      val updatedCandidates = mutableListOf<ScannedTrackCandidate>()
       val missingTrackIds = HashSet<Long>()
       val listedFolderKeys = HashSet<String>()
       val scanSemaphore = Semaphore(permits = maxConcurrency.coerceIn(1, 3))
@@ -704,11 +693,8 @@ class SmbRepository(private val context: Context) {
                         val info = share.getFileInformation(normFile).standardInformation
                         listedFolderKeys.add(folderKey)
                         val needsLegacyClassify = fileKey in legacyExcludedKeysToClassify
-                        if (fileKey !in existingFileKeys && (fileKey !in excludedFileKeys || needsLegacyClassify)) {
-                          val parentDir = normFile.substringBeforeLast('\\', "")
-                          val stem = normFile.substringAfterLast('\\').substringBeforeLast('.')
-                          val sidecarCandidate =
-                            if (parentDir.isEmpty()) "$stem.lrc" else "$parentDir\\$stem.lrc"
+                        val shouldRefresh = refreshExisting && fileKey in existingFileKeys
+                        if (shouldRefresh || (fileKey !in existingFileKeys && (fileKey !in excludedFileKeys || needsLegacyClassify))) {
                           val candidate =
                             extractTrackCandidate(
                               diskShare = share,
@@ -718,24 +704,28 @@ class SmbRepository(private val context: Context) {
                               filePath = normFile,
                               sizeBytes = info.endOfFile,
                               folderFallbackArt = null,
-                              sidecarLrcPath = sidecarCandidate,
                               sourceFolderKey = folderKey,
                               fallbackHost = target.fallbackHost,
                               isSingleFile = true,
+                              forceOverwriteArtwork = refreshExisting,
                             )
-                          val dedupeKey = TrackDeduplicator.buildDedupeKey(candidate)
-                          if (needsLegacyClassify) {
-                            if (dedupeKey in knownDedupeKeys) {
+                          if (shouldRefresh) {
+                            updatedCandidates.add(candidate)
+                          } else {
+                            val dedupeKey = TrackDeduplicator.buildDedupeKey(candidate)
+                            if (needsLegacyClassify) {
+                              if (dedupeKey in knownDedupeKeys) {
+                                skippedDuplicateKeys.add(fileKey)
+                              } else {
+                                confirmedManualExcludedKeys.add(fileKey)
+                              }
+                            } else if (dedupeKey in knownDedupeKeys) {
                               skippedDuplicateKeys.add(fileKey)
                             } else {
-                              confirmedManualExcludedKeys.add(fileKey)
+                              knownDedupeKeys.add(dedupeKey)
+                              newCandidates.add(candidate)
+                              onProgress(newCandidates.size, missingTrackIds.size)
                             }
-                          } else if (dedupeKey in knownDedupeKeys) {
-                            skippedDuplicateKeys.add(fileKey)
-                          } else {
-                            knownDedupeKeys.add(dedupeKey)
-                            newCandidates.add(candidate)
-                            onProgress(newCandidates.size, missingTrackIds.size)
                           }
                         }
                       } catch (ce: CancellationException) {
@@ -777,7 +767,6 @@ class SmbRepository(private val context: Context) {
 
                       val subdirs = mutableListOf<String>()
                       val newAudioEntries = mutableListOf<Pair<String, Long>>()
-                      val lrcByStem = HashMap<String, String>()
                       var folderCoverPath: String? = null
 
                       for (entry in entries) {
@@ -800,13 +789,12 @@ class SmbRepository(private val context: Context) {
                             )
                           seenFileKeys.add(fileKey)
                           if (
-                            fileKey !in existingFileKeys &&
-                              (fileKey !in excludedFileKeys || fileKey in legacyExcludedKeysToClassify)
+                            (refreshExisting && fileKey in existingFileKeys) ||
+                              (fileKey !in existingFileKeys &&
+                                (fileKey !in excludedFileKeys || fileKey in legacyExcludedKeysToClassify))
                           ) {
                             newAudioEntries.add(childPath to entry.endOfFile)
                           }
-                        } else if (name.lowercase(Locale.ROOT).endsWith(".lrc")) {
-                          lrcByStem[name.substringBeforeLast('.').lowercase(Locale.ROOT)] = childPath
                         } else if (folderCoverPath == null && isCoverImage(name)) {
                           folderCoverPath = childPath
                         }
@@ -817,7 +805,7 @@ class SmbRepository(private val context: Context) {
 
                       if (newAudioEntries.isNotEmpty()) {
                         val cachedFolderArtPath =
-                          folderCoverPath?.let { cacheFolderCover(share, it) }
+                          folderCoverPath?.let { cacheFolderCover(share, it, forceOverwrite = refreshExisting) }
                         val folderCandidates =
                           coroutineScope {
                             newAudioEntries
@@ -825,9 +813,6 @@ class SmbRepository(private val context: Context) {
                                 async(Dispatchers.IO) {
                                   scanSemaphore.withPermit {
                                     currentCoroutineContext().ensureActive()
-                                    val audioName = filePath.substringAfterLast('\\')
-                                    val stem =
-                                      audioName.substringBeforeLast('.').lowercase(Locale.ROOT)
                                     extractTrackCandidate(
                                       diskShare = share,
                                       host = host,
@@ -836,10 +821,10 @@ class SmbRepository(private val context: Context) {
                                       filePath = filePath,
                                       sizeBytes = sizeBytes,
                                       folderFallbackArt = cachedFolderArtPath,
-                                      sidecarLrcPath = lrcByStem[stem],
                                       sourceFolderKey = folderKey,
                                       fallbackHost = target.fallbackHost,
                                       isSingleFile = false,
+                                      forceOverwriteArtwork = refreshExisting,
                                     )
                                   }
                                 }
@@ -848,6 +833,10 @@ class SmbRepository(private val context: Context) {
                           }
                         for (candidate in folderCandidates) {
                           val fileKey = PlaylistRepository.buildTrackFileKey(candidate)
+                          if (refreshExisting && fileKey in existingFileKeys) {
+                            updatedCandidates.add(candidate)
+                            continue
+                          }
                           val dedupeKey = TrackDeduplicator.buildDedupeKey(candidate)
                           if (fileKey in legacyExcludedKeysToClassify) {
                             if (dedupeKey in knownDedupeKeys) {
@@ -888,6 +877,7 @@ class SmbRepository(private val context: Context) {
 
       DiffScanResult(
         newCandidates = newCandidates,
+        updatedCandidates = updatedCandidates,
         missingTrackIds = missingTrackIds,
         listedFolderKeys = listedFolderKeys,
         skippedDuplicateKeys = skippedDuplicateKeys,
@@ -1023,10 +1013,10 @@ class SmbRepository(private val context: Context) {
     filePath: String,
     sizeBytes: Long,
     folderFallbackArt: String?,
-    sidecarLrcPath: String?,
     sourceFolderKey: String,
     fallbackHost: String = "",
     isSingleFile: Boolean = false,
+    forceOverwriteArtwork: Boolean = false,
   ): ScannedTrackCandidate {
     val fileName = filePath.substringAfterLast('\\')
     val parentFolder = filePath.substringBeforeLast('\\', "").substringAfterLast('\\')
@@ -1036,11 +1026,6 @@ class SmbRepository(private val context: Context) {
     var rawAlbum: String? = null
     var durationMs = 0L
     var embeddedArtPath: String? = null
-    var savedLyricsPath: String? = null
-
-    if (sidecarLrcPath != null) {
-      savedLyricsPath = cacheSmbTextLyrics(diskShare, host, shareName, filePath, sidecarLrcPath)
-    }
 
     val retriever = MediaMetadataRetriever()
     try {
@@ -1072,13 +1057,7 @@ class SmbRepository(private val context: Context) {
             } else {
               "track:$host/$shareName/$filePath"
             }
-          embeddedArtPath = saveCompressedArtwork(artKey, pic)
-        }
-        if (savedLyricsPath == null) {
-          val embeddedLyrics = SmbLyricsExtractor.extractEmbeddedLyrics(dataSource, fileName)
-          if (!embeddedLyrics.isNullOrBlank()) {
-            savedLyricsPath = saveLyricsText("track:$host/$shareName/$filePath", embeddedLyrics)
-          }
+          embeddedArtPath = saveCompressedArtwork(artKey, pic, forceOverwrite = forceOverwriteArtwork)
         }
       }
     } catch (_: Exception) {
@@ -1114,7 +1093,7 @@ class SmbRepository(private val context: Context) {
       fileSizeBytes = sizeBytes,
       artworkPath = embeddedArtPath ?: folderFallbackArt,
       sourceFolderKey = sourceFolderKey,
-      lyricsPath = savedLyricsPath,
+      lyricsPath = null,
       sourceType = SourceType.SMB,
       sourceId = "$host:$port".lowercase(Locale.ROOT),
       fallbackHost = fallbackHost,
@@ -1123,17 +1102,14 @@ class SmbRepository(private val context: Context) {
   }
 
   /**
-   * Lazily checks for sidecar .lrc or embedded lyrics when playing an already-scanned track
-   * whose [TrackEntity.lyricsPath] is not yet populated.
+   * Reads sidecar .lrc and/or embedded lyrics fresh into memory for the active SMB track.
+   * Never writes lyrics permanently to disk.
    */
-  suspend fun fetchLyricsForTrack(track: TrackEntity): String? =
+  suspend fun loadLyricsTextForTrack(track: TrackEntity): String? =
     withContext(Dispatchers.IO) {
       if (track.parsedSourceType != SourceType.SMB) return@withContext null
-      val cacheKey = "track:${track.host}/${track.shareName}/${track.relativePath}"
-      val existingFile = File(lyricsDir, "${sha256(cacheKey)}.lrc")
-      if (existingFile.exists() && existingFile.length() > 0L) {
-        return@withContext existingFile.absolutePath
-      }
+      var bestText: String? = null
+      var bestRank = -1
 
       try {
         withPooledShareRetry(track.host, track.port, track.shareName, track.fallbackHost) { diskShare ->
@@ -1141,53 +1117,60 @@ class SmbRepository(private val context: Context) {
           val dotIdx = track.relativePath.lastIndexOf('.')
           if (dotIdx > 0) {
             val lrcCandidate = track.relativePath.substring(0, dotIdx) + ".lrc"
-            val sidecarSaved =
-              cacheSmbTextLyrics(
-                diskShare = diskShare,
-                host = track.host,
-                shareName = track.shareName,
-                audioRelativePath = track.relativePath,
-                lrcPath = lrcCandidate,
-              )
-            if (sidecarSaved != null) return@withPooledShareRetry sidecarSaved
-          }
-
-          // 2. Check embedded tags (FLAC / ID3v2 USLT+SYLT / OGG / M4A)
-          val smbFile =
-            diskShare.openFile(
-              track.relativePath,
-              EnumSet.of(AccessMask.GENERIC_READ),
-              null,
-              SMB2ShareAccess.ALL,
-              SMB2CreateDisposition.FILE_OPEN,
-              null,
-            )
-          val size = smbFile.fileInformation.standardInformation.endOfFile
-          SmbMediaDataSource(smbFile, size).use { ds ->
-            val text = SmbLyricsExtractor.extractEmbeddedLyrics(ds, track.fileName)
-            if (!text.isNullOrBlank()) {
-              return@withPooledShareRetry saveLyricsText(cacheKey, text)
+            val sidecarText = readSmbTextLyrics(diskShare, lrcCandidate)
+            if (!sidecarText.isNullOrBlank()) {
+              val rank = lyricsSyncRank(sidecarText)
+              if (rank > bestRank) {
+                bestRank = rank
+                bestText = sidecarText
+              }
             }
           }
-          null
+
+          // 2. Check embedded tags if we don't already have full word-synced lyrics
+          if (bestRank < lyricsSyncRankValue(LyricsSyncLevel.WORD_SYNCED)) {
+            val smbFile =
+              diskShare.openFile(
+                track.relativePath,
+                EnumSet.of(AccessMask.GENERIC_READ),
+                null,
+                SMB2ShareAccess.ALL,
+                SMB2CreateDisposition.FILE_OPEN,
+                null,
+              )
+            val size = smbFile.fileInformation.standardInformation.endOfFile
+            SmbMediaDataSource(smbFile, size).use { ds ->
+              val embeddedText = SmbLyricsExtractor.extractEmbeddedLyrics(ds, track.fileName)
+              if (!embeddedText.isNullOrBlank()) {
+                val rank = lyricsSyncRank(embeddedText)
+                if (rank > bestRank) {
+                  bestRank = rank
+                  bestText = embeddedText
+                }
+              }
+            }
+          }
+
+          bestText
         }
       } catch (_: Throwable) {
-        null
+        bestText
       }
     }
 
-  private fun cacheSmbTextLyrics(
-    diskShare: DiskShare,
-    host: String,
-    shareName: String,
-    audioRelativePath: String,
-    lrcPath: String,
-  ): String? {
-    val cacheKey = "track:$host/$shareName/$audioRelativePath"
-    val targetFile = File(lyricsDir, "${sha256(cacheKey)}.lrc")
-    if (targetFile.exists() && targetFile.length() > 0L) return targetFile.absolutePath
+  private fun lyricsSyncRank(text: String): Int =
+    lyricsSyncRankValue(LyricsParser.parse(text).syncLevel)
 
-    return try {
+  private fun lyricsSyncRankValue(level: LyricsSyncLevel): Int =
+    when (level) {
+      LyricsSyncLevel.WORD_SYNCED -> 3
+      LyricsSyncLevel.MIXED_SYNCED -> 2
+      LyricsSyncLevel.LINE_SYNCED -> 1
+      LyricsSyncLevel.UNSYNCED -> 0
+    }
+
+  private fun readSmbTextLyrics(diskShare: DiskShare, lrcPath: String): String? =
+    try {
       diskShare.openFile(
         lrcPath,
         EnumSet.of(AccessMask.GENERIC_READ),
@@ -1206,13 +1189,11 @@ class SmbRepository(private val context: Context) {
           if (read <= 0) break
           readTotal += read
         }
-        val text = decodeTextAuto(bytes, readTotal)
-        if (text.isBlank()) null else saveLyricsText(cacheKey, text)
+        decodeTextAuto(bytes, readTotal).takeIf { it.isNotBlank() }
       }
     } catch (_: Throwable) {
       null
     }
-  }
 
   private fun decodeTextAuto(bytes: ByteArray, length: Int): String {
     if (length >= 2) {
@@ -1235,20 +1216,14 @@ class SmbRepository(private val context: Context) {
     return String(bytes, 0, length, StandardCharsets.UTF_8)
   }
 
-  private fun saveLyricsText(cacheKey: String, text: String): String? {
-    val targetFile = File(lyricsDir, "${sha256(cacheKey)}.lrc")
-    return try {
-      targetFile.writeText(text, StandardCharsets.UTF_8)
-      targetFile.absolutePath
-    } catch (_: Throwable) {
-      null
-    }
-  }
-
-  private fun cacheFolderCover(diskShare: DiskShare, coverPath: String): String? {
+  private fun cacheFolderCover(
+    diskShare: DiskShare,
+    coverPath: String,
+    forceOverwrite: Boolean = false,
+  ): String? {
     val key = "folder:${diskShare.smbPath}|$coverPath"
     val targetFile = File(artworkDir, "${sha256(key)}.jpg")
-    if (targetFile.exists()) return targetFile.absolutePath
+    if (!forceOverwrite && targetFile.exists()) return targetFile.absolutePath
 
     return try {
       diskShare.openFile(
@@ -1270,22 +1245,28 @@ class SmbRepository(private val context: Context) {
           System.arraycopy(chunk, 0, bytes, readTotal, read)
           readTotal += read
         }
-        saveCompressedArtwork(key, bytes)
+        saveCompressedArtwork(key, bytes, forceOverwrite = forceOverwrite)
       }
     } catch (_: Exception) {
       null
     }
   }
 
-  private fun saveCompressedArtwork(cacheKey: String, rawBytes: ByteArray): String? {
+  private fun saveCompressedArtwork(
+    cacheKey: String,
+    rawBytes: ByteArray,
+    forceOverwrite: Boolean = false,
+  ): String? {
     val crc = CRC32().apply { update(rawBytes) }.value
     val contentSig = "${rawBytes.size}:$crc"
-    coverHashCache[contentSig]?.let { cachedPath ->
-      if (File(cachedPath).exists()) return cachedPath
+    if (!forceOverwrite) {
+      coverHashCache[contentSig]?.let { cachedPath ->
+        if (File(cachedPath).exists()) return cachedPath
+      }
     }
 
     val targetFile = File(artworkDir, "${sha256(cacheKey)}.jpg")
-    if (targetFile.exists()) {
+    if (!forceOverwrite && targetFile.exists()) {
       coverHashCache[contentSig] = targetFile.absolutePath
       return targetFile.absolutePath
     }
@@ -1309,8 +1290,11 @@ class SmbRepository(private val context: Context) {
       FileOutputStream(tempFile).use { fos ->
         fos.write(outStream.toByteArray())
       }
-      if (!targetFile.exists()) {
-        tempFile.renameTo(targetFile)
+      if (forceOverwrite || !targetFile.exists()) {
+        if (!tempFile.renameTo(targetFile)) {
+          targetFile.delete()
+          tempFile.renameTo(targetFile)
+        }
       } else {
         tempFile.delete()
       }

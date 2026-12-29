@@ -116,6 +116,9 @@ interface PlaylistDao {
   @Query("DELETE FROM tracks WHERE playlistId = :playlistId AND sourceFolderKey = :folderKey")
   suspend fun deleteTracksByFolderKey(playlistId: Long, folderKey: String)
 
+  @Query("SELECT DISTINCT artworkPath FROM tracks WHERE artworkPath IS NOT NULL AND artworkPath != ''")
+  suspend fun getAllReferencedArtworkPaths(): List<String>
+
   @Query("UPDATE tracks SET playOrder = playOrder + 1 WHERE playlistId = :playlistId AND playOrder >= :fromOrder")
   suspend fun shiftPlayOrderUpFrom(playlistId: Long, fromOrder: Int)
 

@@ -2,7 +2,7 @@
 
 Minimalist Kotlin + Jetpack Compose (Material 3) music player built for **Phones**, **Samsung DeX / Tablets**, **Google TV / Fire TV**, and **Android Auto**.
 
-Current build: **`v1.43`** — [`apk/ntmify_v1.43.apk`](apk/ntmify_v1.43.apk)
+Current build: **`v1.50`** — [`apk/ntmify_v1.50.apk`](apk/ntmify_v1.50.apk)
 
 ## Screenshots
 
@@ -23,7 +23,7 @@ Current build: **`v1.43`** — [`apk/ntmify_v1.43.apk`](apk/ntmify_v1.43.apk)
 - **Network share authentication:** Tries guest access first on new shares and prompts for a username and password if declined; remembers the last used mode and encrypts saved passwords on-device using Android Keystore. Tap the edit icon on any share card to rename, switch between guest and signed-in access, update credentials, or remove a saved share.
 - **Randomized playlists:** Combine folders from any source into shuffled playlists; play any playlist with one tap and remove tracks directly from the player.
 - **Background rescan & prune:** Automatically checks the active playlist in the background after playback starts (2-hour cooldown) to pick up newly added files while skipping duplicates and manually removed tracks. Playlist cards show the skipped duplicate count next to the track count and include **Rescan** and **Prune** buttons with live progress.
-- **Synced lyrics:** Displays timed `.lrc` lyric lines directly with playback (120 ms ahead of the timestamp); tap any line to seek.
+- **Synced lyrics:** Displays timed `.lrc` lines and word-level `<mm:ss.xx>` highlighting (including blank `CLEAR` pauses) in a fixed-height caption so artwork never shifts; tap any line in the full lyrics panel to seek.
 - **Track info OSD:** Shows codec, bitrate/details, and file location.
 - **Smooth transitions:** Crossfades artwork (including across different aspect ratios) and preloads upcoming tracks.
 - **Display & UX:** Dark and light themes, keep-screen-on toggle, fullscreen artwork mode, and press-back-again exit confirmation.

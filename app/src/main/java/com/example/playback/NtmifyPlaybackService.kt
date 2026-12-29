@@ -115,6 +115,15 @@ class NtmifyPlaybackService : MediaLibraryService() {
         .setWakeMode(C.WAKE_MODE_NETWORK)
         .build()
     exoPlayerRef = player
+    app.liveProgressProvider = {
+      if (Looper.myLooper() == mainHandler.looper && exoPlayerRef === player) {
+        val pos = player.currentPosition.coerceAtLeast(0L)
+        val dur = player.duration.takeIf { it != C.TIME_UNSET }?.coerceAtLeast(0L) ?: 0L
+        PlaybackProgress(positionMs = pos, durationMs = dur)
+      } else {
+        null
+      }
+    }
 
     val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     @Suppress("DEPRECATION")
@@ -1106,6 +1115,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
     mainHandler.removeCallbacksAndMessages(null)
     sessionListeners.clear()
     sessionPlayerRef = null
+    app.liveProgressProvider = null
     exoPlayerRef = null
     openAppPendingIntent = null
     isForegroundPromoted = false

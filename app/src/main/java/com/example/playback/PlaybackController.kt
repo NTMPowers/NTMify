@@ -150,7 +150,18 @@ class PlaybackController(
   private val _progress = MutableStateFlow(PlaybackProgress())
   val progress: StateFlow<PlaybackProgress> = _progress.asStateFlow()
 
+  private val app: com.example.NtmifyApplication?
+    get() = context.applicationContext as? com.example.NtmifyApplication
+
   private val pendingActions = ArrayList<(MediaController) -> Unit>()
+
+  private fun readCurrentProgress(mc: MediaController): PlaybackProgress {
+    app?.liveProgressProvider?.invoke()?.let { return it }
+    return PlaybackProgress(
+      positionMs = mc.currentPosition.coerceAtLeast(0L),
+      durationMs = mc.duration.coerceAtLeast(0L),
+    )
+  }
 
   fun connect() {
     if (controller != null || controllerFuture != null) return
@@ -328,8 +339,8 @@ class PlaybackController(
 
   private fun syncStateFromPlayer(mc: MediaController) {
     val currentId = mc.currentMediaItem?.mediaId?.toLongOrNull() ?: queueCoordinator.getCurrentTrackId()
-    val dur = mc.duration.coerceAtLeast(0L)
-    val pos = mc.currentPosition.coerceAtLeast(0L)
+    val currentProgress = readCurrentProgress(mc)
+    val dur = currentProgress.durationMs
     val audioFmt = extractAudioFormat(mc)
     val playingNow = mc.isPlaying
     _state.update {
@@ -346,7 +357,12 @@ class PlaybackController(
         audioFormat = audioFmt ?: it.audioFormat?.takeIf { fmt -> fmt.trackId == currentId },
       )
     }
-    _progress.value = PlaybackProgress(positionMs = pos, durationMs = dur)
+    _progress.value = currentProgress
+    if (playingNow) {
+      if (positionJob?.isActive != true) startPositionPolling(mc)
+    } else {
+      stopPositionPolling()
+    }
   }
 
   private fun startPositionPolling(mc: MediaController) {
@@ -354,12 +370,11 @@ class PlaybackController(
     positionJob =
       scope.launch {
         while (isActive && mc.isPlaying) {
-          _progress.value =
-            PlaybackProgress(
-              positionMs = mc.currentPosition.coerceAtLeast(0L),
-              durationMs = mc.duration.coerceAtLeast(0L),
-            )
-          delay(250L)
+          val next = readCurrentProgress(mc)
+          if (next != _progress.value) {
+            _progress.value = next
+          }
+          delay(16L)
         }
       }
   }
@@ -513,8 +528,9 @@ class PlaybackController(
 
   fun seekBy(deltaMs: Long) {
     withController { mc ->
-      val duration = mc.duration.takeIf { it > 0L } ?: _progress.value.durationMs
-      val rawTarget = (mc.currentPosition.coerceAtLeast(0L) + deltaMs).coerceAtLeast(0L)
+      val current = readCurrentProgress(mc)
+      val duration = current.durationMs.takeIf { it > 0L } ?: _progress.value.durationMs
+      val rawTarget = (current.positionMs + deltaMs).coerceAtLeast(0L)
       val target = if (duration > 0L) rawTarget.coerceAtMost(duration) else rawTarget
       mc.seekTo(target)
       _progress.update { it.copy(positionMs = target, durationMs = duration.coerceAtLeast(it.durationMs)) }

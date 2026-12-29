@@ -3,6 +3,7 @@ package com.example.data
 import com.example.smb.FolderScanTarget
 import com.example.smb.ScannedTrackCandidate
 import com.example.smb.TrackDeduplicator
+import java.io.File
 import kotlinx.coroutines.flow.Flow
 
 data class CreatedPlaylistReport(
@@ -14,6 +15,7 @@ data class CreatedPlaylistReport(
 data class DiffRescanApplyReport(
   val tracksAdded: Int,
   val tracksRemoved: Int,
+  val tracksUpdated: Int = 0,
   val updatedQueue: List<TrackEntity>,
 )
 
@@ -22,7 +24,10 @@ data class PruneApplyReport(
   val updatedQueue: List<TrackEntity>,
 )
 
-class PlaylistRepository(private val dao: PlaylistDao) {
+class PlaylistRepository(
+  private val dao: PlaylistDao,
+  private val artworkDir: File? = null,
+) {
 
   val playlists: Flow<List<PlaylistSummary>> = dao.observePlaylists()
   val savedHosts: Flow<List<SavedHostEntity>> = dao.observeSavedHosts()
@@ -269,6 +274,9 @@ class PlaylistRepository(private val dao: PlaylistDao) {
         else -> "${remainingFolders.size} sources"
       }
     dao.updatePlaylistSourceLabel(playlistId, label)
+    if (removedFolderKeys.isNotEmpty()) {
+      cleanupOrphanedArtwork()
+    }
   }
 
   suspend fun createEmptyPlaylist(name: String): Long {
@@ -290,6 +298,20 @@ class PlaylistRepository(private val dao: PlaylistDao) {
 
   suspend fun deletePlaylist(playlistId: Long) {
     dao.deletePlaylist(playlistId)
+    cleanupOrphanedArtwork()
+  }
+
+  suspend fun cleanupOrphanedArtwork() {
+    val dir = artworkDir ?: return
+    if (!dir.exists() || !dir.isDirectory) return
+    val referencedPaths = dao.getAllReferencedArtworkPaths().toHashSet()
+    runCatching {
+      dir.listFiles()?.forEach { file ->
+        if (file.isFile && file.absolutePath !in referencedPaths) {
+          file.delete()
+        }
+      }
+    }
   }
 
   suspend fun rerandomizePlaylist(playlistId: Long, activeTrackId: Long?): List<TrackEntity> {
@@ -364,6 +386,7 @@ class PlaylistRepository(private val dao: PlaylistDao) {
   suspend fun applyDiffRescan(
     playlistId: Long,
     newCandidates: List<ScannedTrackCandidate>,
+    updatedCandidates: List<ScannedTrackCandidate> = emptyList(),
     missingTrackIds: Set<Long>,
     activeTrackId: Long?,
     skippedDuplicateKeys: Set<String> = emptySet(),
@@ -371,7 +394,7 @@ class PlaylistRepository(private val dao: PlaylistDao) {
     scannedAt: Long = System.currentTimeMillis(),
   ): DiffRescanApplyReport {
     val playlist = dao.getPlaylist(playlistId)
-      ?: return DiffRescanApplyReport(0, 0, emptyList())
+      ?: return DiffRescanApplyReport(0, 0, 0, emptyList())
     val existing = dao.getTracks(playlistId)
     val excludedKeys = dao.getExcludedTrackKeys(playlistId).toHashSet()
     val legacyKeys = dao.getLegacyExcludedTrackKeys(playlistId).toHashSet()
@@ -381,6 +404,35 @@ class PlaylistRepository(private val dao: PlaylistDao) {
         .filter { id -> id != activeTrackId }
         .toHashSet()
     val surviving = existing.filter { it.id !in safeMissingIds }
+
+    val updatedByFileKey = updatedCandidates.associateBy { buildTrackFileKey(it) }
+    val refreshedEntities = mutableListOf<TrackEntity>()
+    if (updatedByFileKey.isNotEmpty()) {
+      for (track in surviving) {
+        val fresh = updatedByFileKey[buildTrackFileKey(track)] ?: continue
+        val next =
+          track.copy(
+            smbUri = fresh.smbUri,
+            fileName = fresh.fileName,
+            title = fresh.title,
+            artist = fresh.artist,
+            album = fresh.album,
+            hasTagTitle = fresh.hasTagTitle,
+            hasTagArtist = fresh.hasTagArtist,
+            durationMs = fresh.durationMs,
+            fileSizeBytes = fresh.fileSizeBytes,
+            artworkPath = fresh.artworkPath,
+            lyricsPath = null,
+            fallbackHost = fresh.fallbackHost,
+          )
+        if (next != track) {
+          refreshedEntities.add(next)
+        }
+      }
+      if (refreshedEntities.isNotEmpty()) {
+        refreshedEntities.chunked(200).forEach { chunk -> dao.updateTracks(chunk) }
+      }
+    }
 
     val existingFileKeys = surviving.mapTo(HashSet()) { buildTrackFileKey(it) }
     val existingDedupeKeys = surviving.mapTo(HashSet()) { TrackDeduplicator.buildDedupeKey(it) }
@@ -469,37 +521,46 @@ class PlaylistRepository(private val dao: PlaylistDao) {
     }
 
     val updatedQueue =
-      if (addedCount > 0 || actuallyRemovedIds.isNotEmpty()) {
+      if (addedCount > 0 || actuallyRemovedIds.isNotEmpty() || refreshedEntities.isNotEmpty()) {
         val currentTracks = dao.getTracks(playlistId)
-        val newlyInsertedIds =
-          if (addedCount > 0) {
-            val survivingIdSet = surviving.mapTo(HashSet()) { it.id }
-            currentTracks.filter { it.id !in survivingIdSet }.mapTo(HashSet()) { it.id }
-          } else emptySet()
+        if (addedCount > 0 || actuallyRemovedIds.isNotEmpty()) {
+          val newlyInsertedIds =
+            if (addedCount > 0) {
+              val survivingIdSet = surviving.mapTo(HashSet()) { it.id }
+              currentTracks.filter { it.id !in survivingIdSet }.mapTo(HashSet()) { it.id }
+            } else emptySet()
 
-        val reordered =
-          if (playlist.isRandomMode && newlyInsertedIds.isNotEmpty()) {
-            val anchorIdx =
-              activeTrackId?.let { id -> currentTracks.indexOfFirst { it.id == id } } ?: -1
-            val splitAt = if (anchorIdx >= 0) anchorIdx + 1 else 0
-            val playedAndActive = currentTracks.take(splitAt).filter { it.id !in newlyInsertedIds }
-            val existingTail = currentTracks.drop(splitAt).filter { it.id !in newlyInsertedIds }
-            val newTracks = currentTracks.filter { it.id in newlyInsertedIds }
-            val mixedTail = (existingTail + newTracks).shuffled()
-            (playedAndActive + mixedTail).mapIndexed { idx, t -> t.copy(playOrder = idx) }
-          } else {
-            currentTracks.mapIndexed { idx, t -> t.copy(playOrder = idx) }
-          }
-        dao.updatePlayOrders(reordered.map { it.id to it.playOrder })
-        reordered
+          val reordered =
+            if (playlist.isRandomMode && newlyInsertedIds.isNotEmpty()) {
+              val anchorIdx =
+                activeTrackId?.let { id -> currentTracks.indexOfFirst { it.id == id } } ?: -1
+              val splitAt = if (anchorIdx >= 0) anchorIdx + 1 else 0
+              val playedAndActive = currentTracks.take(splitAt).filter { it.id !in newlyInsertedIds }
+              val existingTail = currentTracks.drop(splitAt).filter { it.id !in newlyInsertedIds }
+              val newTracks = currentTracks.filter { it.id in newlyInsertedIds }
+              val mixedTail = (existingTail + newTracks).shuffled()
+              (playedAndActive + mixedTail).mapIndexed { idx, t -> t.copy(playOrder = idx) }
+            } else {
+              currentTracks.mapIndexed { idx, t -> t.copy(playOrder = idx) }
+            }
+          dao.updatePlayOrders(reordered.map { it.id to it.playOrder })
+          reordered
+        } else {
+          currentTracks
+        }
       } else {
         existing
       }
+
+    if (actuallyRemovedIds.isNotEmpty() || refreshedEntities.isNotEmpty()) {
+      cleanupOrphanedArtwork()
+    }
 
     dao.updatePlaylistLastScannedAt(playlistId, scannedAt)
     return DiffRescanApplyReport(
       tracksAdded = addedCount,
       tracksRemoved = actuallyRemovedIds.size,
+      tracksUpdated = refreshedEntities.size,
       updatedQueue = updatedQueue,
     )
   }
@@ -515,6 +576,7 @@ class PlaylistRepository(private val dao: PlaylistDao) {
       return PruneApplyReport(tracksRemoved = 0, updatedQueue = existing)
     }
     toRemove.chunked(400).forEach { chunk -> dao.deleteTracksByIds(chunk) }
+    cleanupOrphanedArtwork()
     val remaining = dao.getTracks(playlistId).mapIndexed { idx, t -> t.copy(playOrder = idx) }
     if (remaining.isNotEmpty()) {
       dao.updatePlayOrders(remaining.map { it.id to it.playOrder })

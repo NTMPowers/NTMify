@@ -19,6 +19,7 @@ import com.example.data.TrackEntity
 import com.example.data.UserPreferences
 import com.example.data.UserPreferencesRepository
 import com.example.lyrics.LyricsParser
+import com.example.lyrics.LyricsSyncLevel
 import com.example.lyrics.ParsedLyrics
 import com.example.playback.PlaybackController
 import com.example.playback.PlaybackProgress
@@ -185,7 +186,6 @@ class NtmifyViewModel(
   private var lastUndoTrack: TrackEntity? = null
   private var hasInitializedQueue = false
   private var hasNotifiedAllUnavailable = false
-  private val lyricsCheckedTrackIds = HashSet<Long>()
   private val busyPlaylistActionsFlow = MutableStateFlow<Map<Long, String>>(emptyMap())
   private val isPreparingInitialQueueFlow =
     MutableStateFlow(
@@ -486,11 +486,11 @@ class NtmifyViewModel(
       }
     }
 
-    // Remember last played track & load timed lyrics on track changes
+    // Remember last played track & load timed lyrics fresh in memory on track changes
     viewModelScope.launch {
       uiState
         .map { it.currentTrack }
-        .distinctUntilChanged { a, b -> a?.id == b?.id && a?.lyricsPath == b?.lyricsPath }
+        .distinctUntilChanged { a, b -> a?.id == b?.id }
         .collect { track ->
           if (track != null) {
             preferencesRepository.setLastTrackId(track.id)
@@ -502,46 +502,24 @@ class NtmifyViewModel(
 
   private fun loadLyricsForTrack(track: TrackEntity?) {
     lyricsJob?.cancel()
-    if (track == null) {
-      _currentLyrics.value = ParsedLyrics(emptyList(), isSynced = false)
-      return
-    }
+    _currentLyrics.value = ParsedLyrics(emptyList(), isSynced = false)
+    if (track == null) return
     lyricsJob =
       viewModelScope.launch {
-        val localPath = track.lyricsPath
-        if (!localPath.isNullOrBlank()) {
-          val parsed =
-            withContext(Dispatchers.IO) {
-              runCatching {
-                val f = File(localPath)
-                if (f.exists()) LyricsParser.parse(f.readText()) else null
-              }.getOrNull()
-            }
-          if (parsed != null) {
-            _currentLyrics.value = parsed
-            return@launch
-          }
-        }
-
-        _currentLyrics.value = ParsedLyrics(emptyList(), isSynced = false)
-        if (track.parsedSourceType == SourceType.SMB &&
-          track.id !in lyricsCheckedTrackIds &&
-          sourceAvailabilityMonitor.isSourceAvailable(track.availabilityKey)
-        ) {
-          lyricsCheckedTrackIds.add(track.id)
-          val fetchedPath = smbRepository.fetchLyricsForTrack(track)
-          if (!fetchedPath.isNullOrBlank()) {
-            withContext(Dispatchers.IO) {
-              playlistRepository.updateTrackLyricsPath(track.id, fetchedPath)
-            }
-            val parsed =
-              withContext(Dispatchers.IO) {
-                runCatching { LyricsParser.parse(File(fetchedPath).readText()) }.getOrNull()
+        val rawText =
+          when (track.parsedSourceType) {
+            SourceType.SMB -> {
+              if (sourceAvailabilityMonitor.isSourceAvailable(track.availabilityKey)) {
+                smbRepository.loadLyricsTextForTrack(track)
+              } else {
+                null
               }
-            if (parsed != null) {
-              _currentLyrics.value = parsed
             }
+            SourceType.LOCAL, SourceType.USB -> localAndUsbRepository.loadLyricsTextForTrack(track)
           }
+        if (!rawText.isNullOrBlank()) {
+          val parsed = withContext(Dispatchers.Default) { LyricsParser.parse(rawText) }
+          _currentLyrics.value = parsed
         }
       }
   }
@@ -942,6 +920,7 @@ class NtmifyViewModel(
       val localTargets = targets.filter { it.sourceType != SourceType.SMB }
 
       val newCandidates = mutableListOf<com.example.smb.ScannedTrackCandidate>()
+      val updatedCandidates = mutableListOf<com.example.smb.ScannedTrackCandidate>()
       val missingIds = HashSet<Long>()
       val skippedDuplicateKeys = HashSet<String>()
       val confirmedManualExcludedKeys = HashSet<String>()
@@ -955,6 +934,7 @@ class NtmifyViewModel(
             excludedFileKeys = excludedKeys,
             maxConcurrency = if (isManual) 2 else 1,
             legacyExcludedKeysToClassify = legacyExcludedKeys,
+            refreshExisting = isManual,
             onProgress = { added, missing ->
               smbNew = added
               smbMissing = missing
@@ -965,6 +945,7 @@ class NtmifyViewModel(
         smbMissing = smbRes.missingTrackIds.size
         publishScanProgress(force = true)
         newCandidates.addAll(smbRes.newCandidates)
+        updatedCandidates.addAll(smbRes.updatedCandidates)
         missingIds.addAll(smbRes.missingTrackIds)
         skippedDuplicateKeys.addAll(smbRes.skippedDuplicateKeys)
         confirmedManualExcludedKeys.addAll(smbRes.confirmedManualExcludedKeys)
@@ -978,6 +959,7 @@ class NtmifyViewModel(
             existingTracks = existingTracks,
             excludedFileKeys = excludedKeys,
             legacyExcludedKeysToClassify = legacyExcludedKeys,
+            refreshExisting = isManual,
             onProgress = { added, missing ->
               localNew = added
               localMissing = missing
@@ -988,6 +970,7 @@ class NtmifyViewModel(
         localMissing = localRes.missingTrackIds.size
         publishScanProgress(force = true)
         newCandidates.addAll(localRes.newCandidates)
+        updatedCandidates.addAll(localRes.updatedCandidates)
         missingIds.addAll(localRes.missingTrackIds)
         skippedDuplicateKeys.addAll(localRes.skippedDuplicateKeys)
         confirmedManualExcludedKeys.addAll(localRes.confirmedManualExcludedKeys)
@@ -1010,6 +993,7 @@ class NtmifyViewModel(
           playlistRepository.applyDiffRescan(
             playlistId = playlistId,
             newCandidates = newCandidates,
+            updatedCandidates = updatedCandidates,
             missingTrackIds = missingIds,
             activeTrackId = activeTrackId,
             skippedDuplicateKeys = skippedDuplicateKeys,
@@ -1017,7 +1001,15 @@ class NtmifyViewModel(
           )
         }
 
-      if ((report.tracksAdded > 0 || report.tracksRemoved > 0) && isActivePlaylist) {
+      if (isManual) {
+        runCatching { coil.Coil.imageLoader(appContext).memoryCache?.clear() }
+        if (isActivePlaylist) {
+          val refreshedActive = report.updatedQueue.firstOrNull { it.id == activeTrackId } ?: uiState.value.currentTrack
+          loadLyricsForTrack(refreshedActive)
+        }
+      }
+
+      if ((report.tracksAdded > 0 || report.tracksRemoved > 0 || report.tracksUpdated > 0) && isActivePlaylist) {
         val activeFilter = appliedFilterFlow.value
         val activeQueue = filterTracks(report.updatedQueue, activeFilter)
         val anchor = activeTrackId?.takeIf { id -> activeQueue.any { it.id == id } }
@@ -1025,11 +1017,19 @@ class NtmifyViewModel(
         playbackController.syncReorderedQueue(activeQueue, anchorTrackId = anchor)
       }
 
-      if (report.tracksAdded > 0) {
-        val noun = if (report.tracksAdded == 1) "track" else "tracks"
-        val extra =
-          if (report.tracksRemoved > 0) ", removed ${report.tracksRemoved}" else ""
-        _events.tryEmit(UiEvent.OsdNotice("Added ${report.tracksAdded} new $noun$extra"))
+      if (report.tracksAdded > 0 || report.tracksUpdated > 0) {
+        val parts = mutableListOf<String>()
+        if (report.tracksAdded > 0) {
+          val noun = if (report.tracksAdded == 1) "track" else "tracks"
+          parts.add("Added ${report.tracksAdded} new $noun")
+        }
+        if (report.tracksUpdated > 0) {
+          parts.add("updated ${report.tracksUpdated}")
+        }
+        if (report.tracksRemoved > 0) {
+          parts.add("removed ${report.tracksRemoved}")
+        }
+        _events.tryEmit(UiEvent.OsdNotice(parts.joinToString(", ").replaceFirstChar { it.uppercase() }))
       } else if (isManual) {
         if (report.tracksRemoved > 0) {
           val noun = if (report.tracksRemoved == 1) "track" else "tracks"

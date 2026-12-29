@@ -1,10 +1,13 @@
 package com.example
 
 import android.app.Application
+import coil.ImageLoader
+import coil.ImageLoaderFactory
 import com.example.data.NtmifyDatabase
 import com.example.data.PlaylistRepository
 import com.example.data.UserPreferencesRepository
 import com.example.playback.PlaybackController
+import com.example.playback.PlaybackProgress
 import com.example.playback.PlaybackQueueCoordinator
 import com.example.smb.CredentialCipher
 import com.example.smb.SmbCredentials
@@ -12,19 +15,22 @@ import com.example.smb.SmbRepository
 import com.example.smb.ZeroConfigDiscovery
 import com.example.source.LocalAndUsbRepository
 import com.example.source.SourceAvailabilityMonitor
+import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
-class NtmifyApplication : Application() {
+class NtmifyApplication : Application(), ImageLoaderFactory {
 
   private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val hostsLoaded = CompletableDeferred<Unit>()
 
   val database: NtmifyDatabase by lazy { NtmifyDatabase.getInstance(this) }
-  val playlistRepository: PlaylistRepository by lazy { PlaylistRepository(database.playlistDao()) }
+  val playlistRepository: PlaylistRepository by lazy {
+    PlaylistRepository(database.playlistDao(), File(filesDir, "artwork"))
+  }
   val preferencesRepository: UserPreferencesRepository by lazy { UserPreferencesRepository(this) }
   val smbRepository: SmbRepository by lazy { SmbRepository(this) }
   val localAndUsbRepository: LocalAndUsbRepository by lazy { LocalAndUsbRepository(this) }
@@ -42,6 +48,7 @@ class NtmifyApplication : Application() {
   @Volatile var isPlaybackServiceRunning: Boolean = false
   @Volatile var isResumingPlayback: Boolean = false
   @Volatile var awaitingFirstPlayingAfterAutoStart: Boolean = false
+  @Volatile var liveProgressProvider: (() -> PlaybackProgress?)? = null
 
   suspend fun awaitHostsLoaded() {
     hostsLoaded.await()
@@ -54,10 +61,22 @@ class NtmifyApplication : Application() {
     }
   }
 
+  override fun newImageLoader(): ImageLoader =
+    ImageLoader.Builder(this)
+      .diskCache(null)
+      .build()
+
   override fun onCreate() {
     super.onCreate()
     sourceAvailabilityMonitor.start()
     appScope.launch {
+      // Remove legacy permanent on-disk lyrics cache and redundant Coil disk cache.
+      runCatching {
+        val legacyLyricsDir = File(filesDir, "lyrics")
+        if (legacyLyricsDir.exists()) legacyLyricsDir.deleteRecursively()
+        val legacyCoilCache = File(cacheDir, "image_cache")
+        if (legacyCoilCache.exists()) legacyCoilCache.deleteRecursively()
+      }
       try {
         playlistRepository.getSavedHostsOnce().forEach { host ->
           if (host.fallbackHost.isNotBlank()) {
