@@ -28,6 +28,7 @@ data class UserPreferences(
   val repeatMode: RepeatModePref = RepeatModePref.ALL,
   val activePlaylistId: Long? = null,
   val lastTrackId: Long? = null,
+  val lastPositionMs: Long = 0L,
 )
 
 private val Context.dataStore by preferencesDataStore(name = "ntmify_prefs")
@@ -40,6 +41,7 @@ class UserPreferencesRepository(private val context: Context) {
     val REPEAT_MODE = intPreferencesKey("repeat_mode")
     val ACTIVE_PLAYLIST_ID = longPreferencesKey("active_playlist_id")
     val LAST_TRACK_ID = longPreferencesKey("last_track_id")
+    val LAST_POSITION_MS = longPreferencesKey("last_position_ms")
   }
 
   val preferences: Flow<UserPreferences> =
@@ -51,12 +53,14 @@ class UserPreferencesRepository(private val context: Context) {
       val repeat = RepeatModePref.entries.getOrElse(repeatOrdinal) { RepeatModePref.ALL }
       val playlistId = prefs[Keys.ACTIVE_PLAYLIST_ID]?.takeIf { it > 0L }
       val lastTrackId = prefs[Keys.LAST_TRACK_ID]?.takeIf { it > 0L }
+      val lastPositionMs = (prefs[Keys.LAST_POSITION_MS] ?: 0L).coerceAtLeast(0L)
       UserPreferences(
         themeMode = theme,
         keepScreenOnWhilePlaying = prefs[Keys.KEEP_SCREEN_ON] ?: false,
         repeatMode = repeat,
         activePlaylistId = playlistId,
         lastTrackId = lastTrackId,
+        lastPositionMs = lastPositionMs,
       )
     }
 
@@ -83,6 +87,21 @@ class UserPreferencesRepository(private val context: Context) {
     context.dataStore.edit {
       if (trackId == null) it.remove(Keys.LAST_TRACK_ID)
       else it[Keys.LAST_TRACK_ID] = trackId
+    }
+  }
+
+  suspend fun savePlaybackState(playlistId: Long?, trackId: Long?, positionMs: Long) {
+    val safePos = positionMs.coerceAtLeast(0L)
+    context.dataStore.edit {
+      if (playlistId != null && playlistId > 0L) {
+        it[Keys.ACTIVE_PLAYLIST_ID] = playlistId
+      }
+      if (trackId != null && trackId > 0L) {
+        it[Keys.LAST_TRACK_ID] = trackId
+        it[Keys.LAST_POSITION_MS] = safePos
+      } else {
+        it.remove(Keys.LAST_POSITION_MS)
+      }
     }
   }
 }

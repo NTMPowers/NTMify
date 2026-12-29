@@ -364,12 +364,25 @@ class MainActivity : ComponentActivity() {
     if (isMediaKey && ::app.isInitialized) {
       if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
         when (keyCode) {
-          KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ->
-            activeViewModel?.togglePlayPause() ?: app.playbackController.togglePlayPause()
+          KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+            val state = app.playbackController.state.value
+            if (
+              !state.isPlaying &&
+                (app.isResumingPlayback ||
+                  (state.playWhenReady && app.awaitingFirstPlayingAfterAutoStart))
+            ) {
+              activeViewModel?.playIfPaused() ?: app.playbackController.play()
+            } else {
+              activeViewModel?.togglePlayPause() ?: app.playbackController.togglePlayPause()
+            }
+          }
           KeyEvent.KEYCODE_MEDIA_PLAY ->
             activeViewModel?.playIfPaused() ?: app.playbackController.play()
           KeyEvent.KEYCODE_MEDIA_PAUSE,
-          KeyEvent.KEYCODE_MEDIA_STOP -> app.playbackController.pause()
+          KeyEvent.KEYCODE_MEDIA_STOP -> {
+            app.awaitingFirstPlayingAfterAutoStart = false
+            app.playbackController.pause()
+          }
           KeyEvent.KEYCODE_MEDIA_NEXT,
           KeyEvent.KEYCODE_MEDIA_STEP_FORWARD -> app.playbackController.skipNext()
           KeyEvent.KEYCODE_MEDIA_PREVIOUS,

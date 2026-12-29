@@ -165,7 +165,16 @@ class PlaybackController(
                 controller = null
                 controllerFuture = null
               }
-              _state.update { it.copy(isConnected = false, isPlaying = false, playWhenReady = false) }
+              _state.update {
+                it.copy(
+                  isConnected = false,
+                  isPlaying = false,
+                  playWhenReady = false,
+                  isBuffering = false,
+                  playbackEnded = false,
+                  currentTrackId = null,
+                )
+              }
             }
           }
         )
@@ -435,6 +444,7 @@ class PlaybackController(
   }
 
   fun pause() {
+    (context.applicationContext as? com.example.NtmifyApplication)?.awaitingFirstPlayingAfterAutoStart = false
     _state.update { it.copy(playWhenReady = false) }
     withController { mc ->
       mc.pause()
@@ -447,6 +457,7 @@ class PlaybackController(
         mc.isPlaying ||
           (mc.playWhenReady && mc.playbackState != Player.STATE_ENDED && !_state.value.waitingForSources)
       if (shouldPause) {
+        (context.applicationContext as? com.example.NtmifyApplication)?.awaitingFirstPlayingAfterAutoStart = false
         _state.update { it.copy(playWhenReady = false) }
         mc.pause()
       } else {

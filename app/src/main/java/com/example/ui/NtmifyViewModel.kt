@@ -436,10 +436,17 @@ class NtmifyViewModel(
         hasInitializedQueue = true
         try {
           val app = appContext.applicationContext as? com.example.NtmifyApplication
-          val alreadyLoaded =
-            (app?.hasPerformedInitialRandomize == true) || queueCoordinator.getSize() > 0
           destinationFlow.value = AppDestination.PLAYER
           playbackController.setRepeatMode(prefs.repeatMode)
+          if (app?.isResumingPlayback == true) {
+            sourceAvailabilityMonitor.registerTracks(tracks)
+            queueCoordinator.setUnavailableSourceKeys(sourceAvailabilityMonitor.unavailableKeys.value)
+            return@collect
+          }
+          val serviceActive = app?.isPlaybackServiceRunning == true
+          val alreadyLoaded =
+            serviceActive &&
+              ((app.hasPerformedInitialRandomize) || queueCoordinator.getSize() > 0)
           if (alreadyLoaded) {
             // Preserve the active playback order and currently playing track
             sourceAvailabilityMonitor.registerTracks(tracks)
@@ -455,7 +462,13 @@ class NtmifyViewModel(
             }
           sourceAvailabilityMonitor.registerTracks(randomized)
           queueCoordinator.setUnavailableSourceKeys(sourceAvailabilityMonitor.unavailableKeys.value)
-          if (playbackController.state.value.currentTrackId == null) {
+          val playbackState = playbackController.state.value
+          if (
+            app?.isResumingPlayback != true &&
+              !playbackState.isPlaying &&
+              (!playbackState.playWhenReady || playbackState.currentTrackId == null)
+          ) {
+            app?.awaitingFirstPlayingAfterAutoStart = true
             playbackController.loadQueue(randomized, startIndex = 0, playWhenReady = true)
           }
           scrollTriggerFlow.update { it + 1 }

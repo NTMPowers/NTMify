@@ -1,14 +1,23 @@
 package com.example.playback
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
+import android.view.KeyEvent
 import androidx.annotation.OptIn
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.IntentCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.FlagSet
@@ -22,9 +31,11 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaConstants
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaStyleNotificationHelper
 import androidx.media3.session.SessionCommand
 import com.example.MainActivity
 import com.example.NtmifyApplication
@@ -43,15 +54,23 @@ class NtmifyPlaybackService : MediaLibraryService() {
 
   private companion object {
     const val PLAYLIST_OVERLAY_DURATION_MS = 2_800L
+    const val PERSIST_POSITION_INTERVAL_MS = 5_000L
+    val AUDIO_FOCUS_RETRY_DELAYS_MS = longArrayOf(150L, 400L, 800L)
   }
 
   private var mediaSession: MediaLibrarySession? = null
   private var sessionPlayerRef: ForwardingPlayer? = null
+  private var exoPlayerRef: ExoPlayer? = null
+  private var openAppPendingIntent: PendingIntent? = null
   private val sessionListeners = CopyOnWriteArraySet<Player.Listener>()
   @Volatile private var playlistOverlayName: String? = null
   private var clearPlaylistOverlayRunnable: Runnable? = null
   private var retryRunnable: Runnable? = null
   private var advanceRunnable: Runnable? = null
+  private var persistPositionRunnable: Runnable? = null
+  private var audioFocusRetryRunnable: Runnable? = null
+  private var audioFocusRetryCount = 0
+  @Volatile private var isForegroundPromoted = false
 
   private var wifiLock: WifiManager.WifiLock? = null
   private val mainHandler = Handler(Looper.getMainLooper())
@@ -65,6 +84,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
   override fun onCreate() {
     super.onCreate()
     val app = application as NtmifyApplication
+    app.isPlaybackServiceRunning = true
     val coordinator = app.queueCoordinator
     val monitor = app.sourceAvailabilityMonitor
     val dataSourceFactory = SchemeAwareSmbDataSourceFactory(this, app.smbRepository)
@@ -94,6 +114,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
         .setHandleAudioBecomingNoisy(true)
         .setWakeMode(C.WAKE_MODE_NETWORK)
         .build()
+    exoPlayerRef = player
 
     val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     @Suppress("DEPRECATION")
@@ -113,6 +134,8 @@ class NtmifyPlaybackService : MediaLibraryService() {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
           updateWifiLock(isPlaying)
           if (isPlaying) {
+            app.awaitingFirstPlayingAfterAutoStart = false
+            cancelAudioFocusRetry(resetCount = true)
             cancelPlaybackErrorRunnables()
             activeTrackRetryCount = 0
             lastFailedTrackId = null
@@ -120,6 +143,40 @@ class NtmifyPlaybackService : MediaLibraryService() {
             // Mark current track's source healthy again
             coordinator.getCurrentTrack()?.let { track ->
               monitor.markSourceAvailable(track.availabilityKey)
+            }
+            startPersistingPosition(app, player, coordinator)
+          } else {
+            stopPersistingPosition()
+            savePlaybackSnapshot(app, player, coordinator)
+          }
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+          val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+          Log.i(
+            "NtmifyPlayback",
+            "onPlayWhenReadyChanged playWhenReady=$playWhenReady reason=$reason state=${player.playbackState} items=${player.mediaItemCount} awaitingFirst=${app.awaitingFirstPlayingAfterAutoStart} retry=$audioFocusRetryCount mode=${audioManager?.mode} musicActive=${audioManager?.isMusicActive}",
+          )
+          if (playWhenReady) {
+            cancelAudioFocusRetry(resetCount = false)
+            return
+          }
+          if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
+            app.awaitingFirstPlayingAfterAutoStart = false
+            cancelAudioFocusRetry(resetCount = true)
+            return
+          }
+          if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) {
+            if (
+              app.awaitingFirstPlayingAfterAutoStart &&
+                player.mediaItemCount > 0 &&
+                (audioManager == null || audioManager.mode == AudioManager.MODE_NORMAL) &&
+                audioFocusRetryCount < AUDIO_FOCUS_RETRY_DELAYS_MS.size
+            ) {
+              scheduleAudioFocusRetry(app, player)
+            } else {
+              app.awaitingFirstPlayingAfterAutoStart = false
+              cancelAudioFocusRetry(resetCount = true)
             }
           }
         }
@@ -141,6 +198,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
             val mediaId = mediaItem?.mediaId?.toLongOrNull()
             coordinator.onTrackTransition(mediaId)
             activeTrackRetryCount = 0
+            savePlaybackSnapshot(app, player, coordinator)
             maintainRollingWindow(player, coordinator)
             notifyAutoQueueChanged()
           } catch (_: Throwable) {
@@ -204,6 +262,8 @@ class NtmifyPlaybackService : MediaLibraryService() {
             mainHandler.postDelayed(advance, SourceConfig.SKIP_TO_NEXT_DELAY_MS)
           } else {
             waitingForRecovery = true
+            app.awaitingFirstPlayingAfterAutoStart = false
+            cancelAudioFocusRetry(resetCount = true)
             clearPlaylistTitleOverlay()
             isMutatingWindow = true
             try {
@@ -226,6 +286,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
         },
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
+    openAppPendingIntent = openAppIntent
 
     val removeButton =
       CommandButton.Builder(CommandButton.ICON_UNDEFINED)
@@ -342,11 +403,38 @@ class NtmifyPlaybackService : MediaLibraryService() {
         onCustomCommandAction = { action, args ->
           handleCustomCommand(app, player, coordinator, action, args)
         },
-        onPrepareAutoPlayback = {
+        onPrepareAutoPlayback = { startPlayback ->
           waitingForRecovery = false
-          mainHandler.post {
+          val runPrepare = {
             applyEffectiveRepeatMode(player, coordinator)
+            if (startPlayback) {
+              ensureForegroundForPlayback()
+              if (!player.isPlaying) {
+                app.awaitingFirstPlayingAfterAutoStart = true
+              }
+              if (player.mediaItemCount == 0 && coordinator.hasAnyAvailableTrack()) {
+                applyFreshWindow(player, coordinator, playWhenReady = true)
+              } else if (player.mediaItemCount > 0) {
+                if (player.playbackState == Player.STATE_IDLE) {
+                  player.prepare()
+                }
+                if (!player.playWhenReady) {
+                  player.playWhenReady = true
+                }
+                if (!player.isPlaying) {
+                  player.play()
+                }
+              }
+            }
           }
+          if (Looper.myLooper() == Looper.getMainLooper()) {
+            runPrepare()
+          } else {
+            mainHandler.post(runPrepare)
+          }
+        },
+        onEnsureForeground = {
+          ensureForegroundForPlayback()
         },
       )
 
@@ -369,6 +457,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
     when (action) {
       PlaybackCommands.ACTION_LOAD_QUEUE -> {
         clearPlaylistTitleOverlay()
+        cancelAudioFocusRetry(resetCount = true)
         cancelPlaybackErrorRunnables()
         waitingForRecovery = false
         val playWhenReady = args.getBoolean(PlaybackCommands.ARG_PLAY_WHEN_READY, true)
@@ -384,6 +473,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
           if (player.playbackState == Player.STATE_ENDED) {
             player.seekTo(0L)
           }
+          ensureForegroundForPlayback()
           player.playWhenReady = true
           player.play()
         }
@@ -391,6 +481,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
 
       PlaybackCommands.ACTION_STOP_ALL_UNAVAILABLE -> {
         clearPlaylistTitleOverlay()
+        cancelAudioFocusRetry(resetCount = true)
         cancelPlaybackErrorRunnables()
         waitingForRecovery = true
         isMutatingWindow = true
@@ -650,6 +741,7 @@ class NtmifyPlaybackService : MediaLibraryService() {
       player.prepare()
       player.playWhenReady = playWhenReady
       if (playWhenReady) {
+        ensureForegroundForPlayback()
         player.play()
       }
     } finally {
@@ -822,10 +914,160 @@ class NtmifyPlaybackService : MediaLibraryService() {
     }
   }
 
+  private fun startPersistingPosition(
+    app: NtmifyApplication,
+    player: ExoPlayer,
+    coordinator: PlaybackQueueCoordinator,
+  ) {
+    stopPersistingPosition()
+    val task =
+      object : Runnable {
+        override fun run() {
+          if (!player.isPlaying) {
+            persistPositionRunnable = null
+            return
+          }
+          savePlaybackSnapshot(app, player, coordinator)
+          mainHandler.postDelayed(this, PERSIST_POSITION_INTERVAL_MS)
+        }
+      }
+    persistPositionRunnable = task
+    savePlaybackSnapshot(app, player, coordinator)
+    mainHandler.postDelayed(task, PERSIST_POSITION_INTERVAL_MS)
+  }
+
+  private fun stopPersistingPosition() {
+    persistPositionRunnable?.let { mainHandler.removeCallbacks(it) }
+    persistPositionRunnable = null
+  }
+
+  private fun savePlaybackSnapshot(
+    app: NtmifyApplication,
+    player: ExoPlayer,
+    coordinator: PlaybackQueueCoordinator,
+  ) {
+    try {
+      if (player.playbackState == Player.STATE_IDLE) return
+      val track = coordinator.getCurrentTrack() ?: return
+      val posMs = player.currentPosition.coerceAtLeast(0L)
+      app.persistPlaybackState(track.playlistId, track.id, posMs)
+    } catch (_: Throwable) {
+    }
+  }
+
+  @OptIn(UnstableApi::class)
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (intent?.action == Intent.ACTION_MEDIA_BUTTON) {
+      val keyEvent =
+        IntentCompat.getParcelableExtra(intent, Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+      if (
+        keyEvent?.action == KeyEvent.ACTION_DOWN &&
+          (keyEvent.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
+            keyEvent.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+            keyEvent.keyCode == KeyEvent.KEYCODE_HEADSETHOOK)
+      ) {
+        // Promote synchronously BEFORE ExoPlayer.play() requests audio focus. On Android 15+
+        // (and Samsung One UI), AudioManager rejects requestAudioFocus() with
+        // AUDIOFOCUS_REQUEST_FAILED if the mediaPlayback foreground service has not started yet.
+        ensureForegroundForPlayback()
+      }
+    }
+    return super.onStartCommand(intent, flags, startId)
+  }
+
+  @OptIn(UnstableApi::class)
+  private fun ensureForegroundForPlayback() {
+    if (isForegroundPromoted) return
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        if (nm != null && nm.getNotificationChannel(DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID) == null) {
+          nm.createNotificationChannel(
+            NotificationChannel(
+              DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID,
+              getString(R.string.app_name),
+              NotificationManager.IMPORTANCE_LOW,
+            )
+          )
+        }
+      }
+      val notification =
+        NotificationCompat.Builder(this, DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID)
+          .setSmallIcon(R.drawable.ic_music_note)
+          .setContentTitle(getString(R.string.app_name))
+          .setOngoing(true)
+          .setSilent(true)
+          .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+          .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+          .apply {
+            openAppPendingIntent?.let { setContentIntent(it) }
+            mediaSession?.let { setStyle(MediaStyleNotificationHelper.MediaStyle(it)) }
+          }
+          .build()
+      val fgsType =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        } else {
+          0
+        }
+      ServiceCompat.startForeground(
+        this,
+        DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
+        notification,
+        fgsType,
+      )
+      isForegroundPromoted = true
+      Log.i("NtmifyPlayback", "ensureForegroundForPlayback ok")
+    } catch (t: Throwable) {
+      Log.w("NtmifyPlayback", "ensureForegroundForPlayback failed: ${t.javaClass.simpleName}: ${t.message}")
+    }
+  }
+
+  private fun scheduleAudioFocusRetry(app: NtmifyApplication, player: ExoPlayer) {
+    cancelAudioFocusRetry(resetCount = false)
+    val attempt = audioFocusRetryCount
+    if (attempt >= AUDIO_FOCUS_RETRY_DELAYS_MS.size) return
+    val delayMs = AUDIO_FOCUS_RETRY_DELAYS_MS[attempt]
+    audioFocusRetryCount = attempt + 1
+    val runnable =
+      Runnable {
+        audioFocusRetryRunnable = null
+        if (!app.awaitingFirstPlayingAfterAutoStart || player.mediaItemCount == 0 || player.isPlaying || player.playWhenReady) {
+          return@Runnable
+        }
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (audioManager != null && audioManager.mode != AudioManager.MODE_NORMAL) {
+          app.awaitingFirstPlayingAfterAutoStart = false
+          return@Runnable
+        }
+        Log.i("NtmifyPlayback", "Retrying audio focus after cold-start loss (attempt ${attempt + 1}/${AUDIO_FOCUS_RETRY_DELAYS_MS.size})")
+        ensureForegroundForPlayback()
+        if (player.playbackState == Player.STATE_IDLE) {
+          player.prepare()
+        }
+        player.playWhenReady = true
+        player.play()
+      }
+    audioFocusRetryRunnable = runnable
+    mainHandler.postDelayed(runnable, delayMs)
+  }
+
+  private fun cancelAudioFocusRetry(resetCount: Boolean) {
+    audioFocusRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+    audioFocusRetryRunnable = null
+    if (resetCount) {
+      audioFocusRetryCount = 0
+    }
+  }
+
   override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
     mediaSession
 
   override fun onTaskRemoved(rootIntent: Intent?) {
+    val app = application as NtmifyApplication
+    stopPersistingPosition()
+    exoPlayerRef?.let { player -> savePlaybackSnapshot(app, player, app.queueCoordinator) }
+    cancelAudioFocusRetry(resetCount = true)
     cancelPlaybackErrorRunnables()
     clearPlaylistOverlayRunnable?.let { mainHandler.removeCallbacks(it) }
     clearPlaylistOverlayRunnable = null
@@ -840,6 +1082,10 @@ class NtmifyPlaybackService : MediaLibraryService() {
       } catch (_: Throwable) {
       }
     }
+    app.awaitingFirstPlayingAfterAutoStart = false
+    app.hasPerformedInitialRandomize = false
+    app.queueCoordinator.setQueue(emptyList(), startIndex = 0)
+    isForegroundPromoted = false
     try {
       stopForeground(STOP_FOREGROUND_REMOVE)
     } catch (_: Throwable) {
@@ -848,6 +1094,10 @@ class NtmifyPlaybackService : MediaLibraryService() {
   }
 
   override fun onDestroy() {
+    val app = application as NtmifyApplication
+    stopPersistingPosition()
+    exoPlayerRef?.let { player -> savePlaybackSnapshot(app, player, app.queueCoordinator) }
+    cancelAudioFocusRetry(resetCount = true)
     cancelPlaybackErrorRunnables()
     clearPlaylistOverlayRunnable?.let { mainHandler.removeCallbacks(it) }
     clearPlaylistOverlayRunnable = null
@@ -856,6 +1106,9 @@ class NtmifyPlaybackService : MediaLibraryService() {
     mainHandler.removeCallbacksAndMessages(null)
     sessionListeners.clear()
     sessionPlayerRef = null
+    exoPlayerRef = null
+    openAppPendingIntent = null
+    isForegroundPromoted = false
     updateWifiLock(false)
     mediaSession?.run {
       try {
@@ -868,6 +1121,11 @@ class NtmifyPlaybackService : MediaLibraryService() {
       }
       mediaSession = null
     }
+    app.isPlaybackServiceRunning = false
+    app.isResumingPlayback = false
+    app.awaitingFirstPlayingAfterAutoStart = false
+    app.hasPerformedInitialRandomize = false
+    app.queueCoordinator.setQueue(emptyList(), startIndex = 0)
     super.onDestroy()
   }
 }

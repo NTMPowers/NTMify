@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.core.content.IntentCompat
@@ -95,10 +96,13 @@ class NtmifyAutoLibraryCallback(
   private val scope: CoroutineScope,
   private val autoActionButtons: List<CommandButton>,
   private val onCustomCommandAction: (action: String, args: Bundle) -> Unit,
-  private val onPrepareAutoPlayback: () -> Unit,
+  private val onPrepareAutoPlayback: (startPlayback: Boolean) -> Unit,
+  private val onEnsureForeground: () -> Unit = {},
 ) : MediaLibrarySession.Callback {
 
   private val mainHandler = Handler(Looper.getMainLooper())
+  private val resumptionLock = Any()
+  private var activeResumptionFuture: SettableFuture<MediaSession.MediaItemsWithStartPosition>? = null
 
   private fun defaultListParams(): LibraryParams {
     val extras =
@@ -160,6 +164,62 @@ class NtmifyAutoLibraryCallback(
         KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
           onCustomCommandAction(PlaybackCommands.ACTION_SKIP_PREVIOUS, Bundle.EMPTY)
           return true
+        }
+        KeyEvent.KEYCODE_MEDIA_PAUSE,
+        KeyEvent.KEYCODE_MEDIA_STOP -> {
+          app.awaitingFirstPlayingAfterAutoStart = false
+        }
+        KeyEvent.KEYCODE_MEDIA_PLAY,
+        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+        KeyEvent.KEYCODE_HEADSETHOOK -> {
+          if (keyEvent.repeatCount > 0) return true
+          val player = session.player
+          Log.i(
+            "NtmifyPlayback",
+            "onMediaButtonEvent key=${keyEvent.keyCode} ctrlVer=${controllerInfo.controllerVersion} items=${player.mediaItemCount} isPlaying=${player.isPlaying} playWhenReady=${player.playWhenReady} resuming=${app.isResumingPlayback} awaitingFirst=${app.awaitingFirstPlayingAfterAutoStart}",
+          )
+          // 1. Resumption already in flight (local or slow network share): swallow duplicate presses.
+          if (app.isResumingPlayback) {
+            return true
+          }
+          // 2. Empty player (cold start / after exit): trigger onPlaybackResumption directly so we
+          // bypass Media3 1.6.1's cold-start bug where PLAY_PAUSE/HEADSETHOOK routes through
+          // Util.handlePlayPauseButtonAction() (never calling onPlaybackResumption and setting
+          // playWhenReady=true with 0 items) and PLAY/HEADSETHOOK gets dropped before the
+          // MediaNotificationManager controller finishes connecting asynchronously.
+          if (player.mediaItemCount == 0) {
+            app.awaitingFirstPlayingAfterAutoStart = true
+            onPlaybackResumption(session, controllerInfo)
+            return true
+          }
+          // 3. Initial auto-start is still loading/buffering (works for local AND 3s+ shares):
+          // do not toggle it to paused on a duplicate PLAY_PAUSE/HEADSETHOOK event.
+          if (!player.isPlaying && player.playWhenReady && app.awaitingFirstPlayingAfterAutoStart) {
+            if (player.playbackState == Player.STATE_IDLE) {
+              player.prepare()
+            }
+            player.play()
+            return true
+          }
+          // 4. Player has items loaded and is paused/ended: start playback immediately.
+          if (
+            !player.isPlaying &&
+              (!player.playWhenReady || keyEvent.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY)
+          ) {
+            if (player.playbackState == Player.STATE_ENDED) {
+              player.seekToDefaultPosition()
+            }
+            if (player.playbackState == Player.STATE_IDLE) {
+              player.prepare()
+            }
+            player.playWhenReady = true
+            player.play()
+            return true
+          }
+          // 5. Already playing + explicit PLAY: no-op.
+          if (keyEvent.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY) {
+            return true
+          }
         }
       }
     }
@@ -451,7 +511,7 @@ class NtmifyAutoLibraryCallback(
           app.queueCoordinator.setPlaylistName(playlistName)
           app.queueCoordinator.setUnavailableSourceKeys(app.sourceAvailabilityMonitor.unavailableKeys.value)
           app.queueCoordinator.setQueue(shuffled, startIndex = 0)
-          onPrepareAutoPlayback()
+          onPrepareAutoPlayback(false)
           val window = app.queueCoordinator.buildRollingWindow()
           windowItems =
             window.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) }
@@ -477,7 +537,7 @@ class NtmifyAutoLibraryCallback(
             app.queueCoordinator.setUnavailableSourceKeys(app.sourceAvailabilityMonitor.unavailableKeys.value)
             app.queueCoordinator.setQueue(tracks, startIndex = idx)
           }
-          onPrepareAutoPlayback()
+          onPrepareAutoPlayback(false)
           val window = app.queueCoordinator.buildRollingWindow()
           windowItems =
             window.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) }
@@ -490,7 +550,7 @@ class NtmifyAutoLibraryCallback(
           if (queueIdx >= 0) {
             app.queueCoordinator.setCurrentIndex(queueIdx)
           }
-          onPrepareAutoPlayback()
+          onPrepareAutoPlayback(false)
           val window = app.queueCoordinator.buildRollingWindow()
           windowItems =
             window.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) }
@@ -528,49 +588,93 @@ class NtmifyAutoLibraryCallback(
     mediaSession: MediaSession,
     controller: MediaSession.ControllerInfo,
   ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
-    val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
-    scope.launch(Dispatchers.IO) {
-      val currentWindow = app.queueCoordinator.buildRollingWindow()
-      if (currentWindow.items.isNotEmpty()) {
-        future.set(
-          MediaSession.MediaItemsWithStartPosition(
-            currentWindow.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) },
-            currentWindow.currentOffset,
-            0L,
-          )
-        )
-        return@launch
+    synchronized(resumptionLock) {
+      val existing = activeResumptionFuture
+      if (existing != null && !existing.isDone) {
+        return existing
       }
+      val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
+      activeResumptionFuture = future
+      app.isResumingPlayback = true
+      app.awaitingFirstPlayingAfterAutoStart = true
+      Log.i("NtmifyPlayback", "onPlaybackResumption started")
+      scope.launch(Dispatchers.IO) {
+        try {
+          app.awaitHostsLoaded()
+          val prefs = app.preferencesRepository.preferences.firstOrNull()
+          val playlists = app.playlistRepository.getPlaylistsOnce()
+          val targetPlaylist =
+            prefs?.activePlaylistId?.let { savedId -> playlists.firstOrNull { it.id == savedId } }
+              ?: playlists.firstOrNull()
 
-      val playlists = app.playlistRepository.getPlaylistsOnce()
-      val prefs = app.preferencesRepository.preferences.firstOrNull()
-      val targetPlaylist =
-        prefs?.activePlaylistId?.let { savedId -> playlists.firstOrNull { it.id == savedId } }
-          ?: playlists.firstOrNull()
+          if (targetPlaylist == null) {
+            mainHandler.post {
+              app.awaitingFirstPlayingAfterAutoStart = false
+              completeResumption(future) {
+                future.setException(IllegalStateException("No playlist available to play."))
+              }
+            }
+            return@launch
+          }
 
-      if (targetPlaylist == null) {
-        future.set(MediaSession.MediaItemsWithStartPosition(emptyList(), 0, 0L))
-        return@launch
+          // Freshly re-randomize on playback resumption so headphone/cold start starts a new shuffle.
+          val shuffled = app.playlistRepository.randomizeOnPlaylistStart(targetPlaylist.id)
+          if (shuffled.isEmpty()) {
+            mainHandler.post {
+              app.awaitingFirstPlayingAfterAutoStart = false
+              completeResumption(future) {
+                future.setException(IllegalStateException("Active playlist has no playable tracks."))
+              }
+            }
+            return@launch
+          }
+
+          app.hasPerformedInitialRandomize = true
+          app.sourceAvailabilityMonitor.registerTracks(shuffled)
+          app.queueCoordinator.setPlaylistName(targetPlaylist.name)
+          app.queueCoordinator.setUnavailableSourceKeys(app.sourceAvailabilityMonitor.unavailableKeys.value)
+          app.queueCoordinator.setQueue(shuffled, startIndex = 0)
+          val window = app.queueCoordinator.buildRollingWindow()
+          val result =
+            MediaSession.MediaItemsWithStartPosition(
+              window.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) },
+              window.currentOffset,
+              0L,
+            )
+          mainHandler.post {
+            Log.i("NtmifyPlayback", "onPlaybackResumption delivering ${result.mediaItems.size} items")
+            onEnsureForeground()
+            app.awaitingFirstPlayingAfterAutoStart = true
+            completeResumption(future) {
+              future.set(result)
+            }
+            onPrepareAutoPlayback(true)
+          }
+          notifyQueueChildrenChanged(mediaSession)
+        } catch (t: Throwable) {
+          mainHandler.post {
+            app.awaitingFirstPlayingAfterAutoStart = false
+            completeResumption(future) {
+              future.setException(t)
+            }
+          }
+        }
       }
-
-      val shuffled = app.playlistRepository.randomizeOnPlaylistStart(targetPlaylist.id)
-      app.hasPerformedInitialRandomize = true
-      app.sourceAvailabilityMonitor.registerTracks(shuffled)
-      app.queueCoordinator.setPlaylistName(targetPlaylist.name)
-      app.queueCoordinator.setUnavailableSourceKeys(app.sourceAvailabilityMonitor.unavailableKeys.value)
-      app.queueCoordinator.setQueue(shuffled, startIndex = 0)
-      onPrepareAutoPlayback()
-      val window = app.queueCoordinator.buildRollingWindow()
-      future.set(
-        MediaSession.MediaItemsWithStartPosition(
-          window.items.map { it.toLightweightMediaItem(app.queueCoordinator::resolveUri) },
-          window.currentOffset,
-          0L,
-        )
-      )
-      notifyQueueChildrenChanged(mediaSession)
+      return future
     }
-    return future
+  }
+
+  private fun completeResumption(
+    future: SettableFuture<MediaSession.MediaItemsWithStartPosition>,
+    deliver: () -> Unit,
+  ) {
+    synchronized(resumptionLock) {
+      if (activeResumptionFuture === future) {
+        activeResumptionFuture = null
+      }
+      app.isResumingPlayback = false
+    }
+    deliver()
   }
 
   private fun notifyQueueChildrenChanged(mediaSession: MediaSession) {

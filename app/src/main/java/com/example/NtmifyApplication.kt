@@ -12,6 +12,7 @@ import com.example.smb.SmbRepository
 import com.example.smb.ZeroConfigDiscovery
 import com.example.source.LocalAndUsbRepository
 import com.example.source.SourceAvailabilityMonitor
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -20,6 +21,7 @@ import kotlinx.coroutines.launch
 class NtmifyApplication : Application() {
 
   private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val hostsLoaded = CompletableDeferred<Unit>()
 
   val database: NtmifyDatabase by lazy { NtmifyDatabase.getInstance(this) }
   val playlistRepository: PlaylistRepository by lazy { PlaylistRepository(database.playlistDao()) }
@@ -37,30 +39,48 @@ class NtmifyApplication : Application() {
 
   /** Prevents re-randomizing the active playlist when the Activity/ViewModel recreates after switching apps. */
   @Volatile var hasPerformedInitialRandomize: Boolean = false
+  @Volatile var isPlaybackServiceRunning: Boolean = false
+  @Volatile var isResumingPlayback: Boolean = false
+  @Volatile var awaitingFirstPlayingAfterAutoStart: Boolean = false
+
+  suspend fun awaitHostsLoaded() {
+    hostsLoaded.await()
+  }
+
+  /** Launched on appScope so writes triggered from onTaskRemoved/onDestroy are not canceled. */
+  fun persistPlaybackState(playlistId: Long?, trackId: Long?, positionMs: Long) {
+    appScope.launch {
+      runCatching { preferencesRepository.savePlaybackState(playlistId, trackId, positionMs) }
+    }
+  }
 
   override fun onCreate() {
     super.onCreate()
     sourceAvailabilityMonitor.start()
     appScope.launch {
-      playlistRepository.getSavedHostsOnce().forEach { host ->
-        if (host.fallbackHost.isNotBlank()) {
-          smbRepository.registerHostFallback(host.hostAddress, host.fallbackHost)
-        }
-        val plainPassword = CredentialCipher.decrypt(host.password)
-        if (host.password.isNotEmpty() && !CredentialCipher.isEncrypted(host.password)) {
-          val encrypted = CredentialCipher.encrypt(host.password)
-          if (encrypted.isNotEmpty()) {
-            playlistRepository.upsertSavedHost(host.copy(password = encrypted))
+      try {
+        playlistRepository.getSavedHostsOnce().forEach { host ->
+          if (host.fallbackHost.isNotBlank()) {
+            smbRepository.registerHostFallback(host.hostAddress, host.fallbackHost)
           }
+          val plainPassword = CredentialCipher.decrypt(host.password)
+          if (host.password.isNotEmpty() && !CredentialCipher.isEncrypted(host.password)) {
+            val encrypted = CredentialCipher.encrypt(host.password)
+            if (encrypted.isNotEmpty()) {
+              playlistRepository.upsertSavedHost(host.copy(password = encrypted))
+            }
+          }
+          smbRepository.setCredentials(
+            host.hostAddress,
+            SmbCredentials(
+              username = host.username,
+              password = plainPassword,
+              useGuest = host.useGuest,
+            ),
+          )
         }
-        smbRepository.setCredentials(
-          host.hostAddress,
-          SmbCredentials(
-            username = host.username,
-            password = plainPassword,
-            useGuest = host.useGuest,
-          ),
-        )
+      } finally {
+        hostsLoaded.complete(Unit)
       }
     }
   }
