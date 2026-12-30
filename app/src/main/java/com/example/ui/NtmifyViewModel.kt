@@ -129,6 +129,7 @@ data class NtmifyUiState(
   val unavailableTrackIds: Set<Long> = emptySet(),
   val allSourcesUnavailable: Boolean = false,
   val busyPlaylistActions: Map<Long, String> = emptyMap(),
+  val lyricsEnabled: Boolean = true,
 ) {
   val hasUnappliedFilter: Boolean
     get() = queueSearchQuery.trim() != appliedPlaybackFilter
@@ -165,7 +166,6 @@ class NtmifyViewModel(
   private val queueSearchFlow = MutableStateFlow("")
   private val appliedFilterFlow = MutableStateFlow("")
   private val scrollTriggerFlow = MutableStateFlow(0)
-  private val fullscreenFlow = MutableStateFlow(true)
 
   private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 8)
   val events: SharedFlow<UiEvent> = _events.asSharedFlow()
@@ -186,7 +186,24 @@ class NtmifyViewModel(
   private var lastUndoTrack: TrackEntity? = null
   private var hasInitializedQueue = false
   private var hasNotifiedAllUnavailable = false
+  private data class PendingQueueOrder(
+    val playlistId: Long,
+    val tracks: List<TrackEntity>,
+    val clearSearch: Boolean,
+  )
+
+  private fun matchesQueueOrder(roomTracks: List<TrackEntity>, expected: List<TrackEntity>): Boolean {
+    if (roomTracks.size != expected.size) return false
+    if (expected.isEmpty()) return true
+    if (roomTracks.first().id != expected.first().id) return false
+    if (roomTracks.last().id != expected.last().id) return false
+    val mid = expected.size / 2
+    return roomTracks[mid].id == expected[mid].id
+  }
+
   private val busyPlaylistActionsFlow = MutableStateFlow<Map<Long, String>>(emptyMap())
+  private val pendingOrderFlow = MutableStateFlow<PendingQueueOrder?>(null)
+  private val lyricsEnabledFlow = MutableStateFlow(true)
   private val isPreparingInitialQueueFlow =
     MutableStateFlow(
       ((appContext.applicationContext as? NtmifyApplication)?.hasPerformedInitialRandomize != true) &&
@@ -255,7 +272,6 @@ class NtmifyViewModel(
   private data class AuxUiTuple(
     val prefs: UserPreferences,
     val scrollTrigger: Int,
-    val isFullscreen: Boolean,
     val unavailableKeys: Set<String>,
     val busyPlaylistActions: Map<Long, String>,
   )
@@ -264,16 +280,27 @@ class NtmifyViewModel(
     combine(
       preferencesRepository.preferences,
       scrollTriggerFlow,
-      fullscreenFlow,
       sourceAvailabilityMonitor.unavailableKeys,
       busyPlaylistActionsFlow,
-    ) { prefs, scrollTrigger, isFullscreen, unavailableKeys, busyActions ->
-      AuxUiTuple(prefs, scrollTrigger, isFullscreen, unavailableKeys, busyActions)
+    ) { prefs, scrollTrigger, unavailableKeys, busyActions ->
+      AuxUiTuple(prefs, scrollTrigger, unavailableKeys, busyActions)
     }
 
+  private data class FilterAndPrepTuple(
+    val appliedFilter: String,
+    val isPreparingInitialQueue: Boolean,
+    val pendingOrder: PendingQueueOrder?,
+    val lyricsEnabled: Boolean,
+  )
+
   private val filterAndPrepFlow =
-    combine(appliedFilterFlow, isPreparingInitialQueueFlow) { appliedFilter, isPreparing ->
-      appliedFilter to isPreparing
+    combine(
+      appliedFilterFlow,
+      isPreparingInitialQueueFlow,
+      pendingOrderFlow,
+      lyricsEnabledFlow,
+    ) { appliedFilter, isPreparing, pendingOrder, lyricsEnabled ->
+      FilterAndPrepTuple(appliedFilter, isPreparing, pendingOrder, lyricsEnabled)
     }
 
   val uiState: StateFlow<NtmifyUiState> =
@@ -283,11 +310,54 @@ class NtmifyViewModel(
       playbackController.state,
       auxTupleFlow,
       filterAndPrepFlow,
-    ) { dest, queue, playback, aux, (appliedFilter, isPreparingInitialQueue) ->
+    ) { dest, queue, playback, aux, filterAndPrep ->
+      val (appliedFilter, isPreparingInitialQueue, pendingOrder, lyricsEnabled) =
+        filterAndPrep
       // Keep the unrandomized previous session order out of Now Playing and the queue until cold-launch shuffle finishes.
-      val suppressUnrandomized = isPreparingInitialQueue && playback.currentTrackId == null
-      val effectiveTracks = if (suppressUnrandomized) emptyList() else queue.tracks
-      val effectiveFilteredTracks = if (suppressUnrandomized) emptyList() else queue.filteredTracks
+      val suppressUnrandomized = isPreparingInitialQueue
+      val usePendingOrder =
+        !suppressUnrandomized &&
+          pendingOrder != null &&
+          (queue.activePlaylist?.id != pendingOrder.playlistId ||
+            !matchesQueueOrder(queue.tracks, pendingOrder.tracks))
+
+      val effectiveActivePlaylist =
+        if (usePendingOrder && queue.activePlaylist?.id != pendingOrder.playlistId) {
+          queue.playlists
+            .firstOrNull { it.id == pendingOrder.playlistId }
+            ?.let { summary ->
+              PlaylistEntity(
+                id = summary.id,
+                name = summary.name,
+                sourceLabel = summary.sourceLabel,
+                isRandomMode = summary.isRandomMode,
+                createdAt = summary.createdAt,
+                lastScannedAt = summary.lastScannedAt,
+              )
+            } ?: queue.activePlaylist
+        } else {
+          queue.activePlaylist
+        }
+
+      val effectiveSearchQuery =
+        if (usePendingOrder && pendingOrder.clearSearch) "" else queue.searchQuery
+
+      val effectiveTracks =
+        when {
+          suppressUnrandomized -> emptyList()
+          usePendingOrder -> pendingOrder.tracks
+          else -> queue.tracks
+        }
+
+      val effectiveFilteredTracks =
+        when {
+          suppressUnrandomized -> emptyList()
+          usePendingOrder -> {
+            val q = effectiveSearchQuery.trim()
+            if (q.isEmpty()) pendingOrder.tracks else filterTracks(pendingOrder.tracks, q)
+          }
+          else -> queue.filteredTracks
+        }
 
       val unavailableIds =
         if (aux.unavailableKeys.isEmpty() || effectiveTracks.isEmpty()) {
@@ -314,7 +384,7 @@ class NtmifyViewModel(
       NtmifyUiState(
         destination = dest,
         playlists = queue.playlists,
-        activePlaylist = queue.activePlaylist,
+        activePlaylist = effectiveActivePlaylist,
         queueTracks = effectiveTracks,
         filteredQueueTracks = effectiveFilteredTracks,
         currentTrack = resolvedCurrentTrack,
@@ -323,14 +393,15 @@ class NtmifyViewModel(
             waitingForSources = !playback.isPlaying && (playback.waitingForSources || allUnavailable)
           ),
         preferences = aux.prefs,
-        queueSearchQuery = queue.searchQuery,
+        queueSearchQuery = effectiveSearchQuery,
         appliedPlaybackFilter = appliedFilter,
         scrollToTopTrigger = aux.scrollTrigger,
-        isFullscreen = aux.isFullscreen,
+        isFullscreen = aux.prefs.isFullscreen,
         isReady = !suppressUnrandomized,
         unavailableTrackIds = unavailableIds,
         allSourcesUnavailable = allUnavailable,
         busyPlaylistActions = aux.busyPlaylistActions,
+        lyricsEnabled = lyricsEnabled,
       )
     }
       .flowOn(Dispatchers.Default)
@@ -462,6 +533,8 @@ class NtmifyViewModel(
             }
           sourceAvailabilityMonitor.registerTracks(randomized)
           queueCoordinator.setUnavailableSourceKeys(sourceAvailabilityMonitor.unavailableKeys.value)
+          pendingOrderFlow.value =
+            PendingQueueOrder(playlistId = playlistId, tracks = randomized, clearSearch = true)
           val playbackState = playbackController.state.value
           if (
             app?.isResumingPlayback != true &&
@@ -479,6 +552,17 @@ class NtmifyViewModel(
       }
     }
 
+    // Clear the atomic pending queue order once Room emits the matching playlist & shuffled order.
+    viewModelScope.launch {
+      combine(activePlaylistIdFlow, activeTracksFlow) { id, tracks -> id to tracks }
+        .collect { (id, tracks) ->
+          val pending = pendingOrderFlow.value ?: return@collect
+          if (id == pending.playlistId && matchesQueueOrder(tracks, pending.tracks)) {
+            pendingOrderFlow.value = null
+          }
+        }
+    }
+
     // Clear applied playback filter when active playlist changes
     viewModelScope.launch {
       activePlaylistIdFlow.collect {
@@ -487,6 +571,7 @@ class NtmifyViewModel(
     }
 
     // Remember last played track & load timed lyrics fresh in memory on track changes
+    // (always loaded regardless of the display toggle so Track Info always reflects the song's facts)
     viewModelScope.launch {
       uiState
         .map { it.currentTrack }
@@ -641,6 +726,8 @@ class NtmifyViewModel(
       queueCoordinator.setUnavailableSourceKeys(sourceAvailabilityMonitor.unavailableKeys.value)
       hasInitializedQueue = true
       isPreparingInitialQueueFlow.value = false
+      pendingOrderFlow.value =
+        PendingQueueOrder(playlistId = playlistId, tracks = tracks, clearSearch = true)
       queueSearchFlow.value = ""
       appliedFilterFlow.value = ""
       playbackController.loadQueue(tracks, startIndex = 0, playWhenReady = autoPlay)
@@ -717,6 +804,8 @@ class NtmifyViewModel(
         }
       val activeQueue = filterTracks(reorderedAll, activeFilter)
       val anchor = activeId?.takeIf { id -> activeQueue.any { it.id == id } }
+      pendingOrderFlow.value =
+        PendingQueueOrder(playlistId = playlistId, tracks = reorderedAll, clearSearch = false)
       playbackController.syncReorderedQueue(activeQueue, anchorTrackId = anchor)
       scrollTriggerFlow.update { it + 1 }
     }
@@ -734,6 +823,8 @@ class NtmifyViewModel(
         }
       val activeQueue = filterTracks(reorderedAll, activeFilter)
       val anchor = activeId?.takeIf { id -> activeQueue.any { it.id == id } }
+      pendingOrderFlow.value =
+        PendingQueueOrder(playlistId = playlistId, tracks = reorderedAll, clearSearch = false)
       playbackController.syncReorderedQueue(activeQueue, anchorTrackId = anchor)
       scrollTriggerFlow.update { it + 1 }
     }
@@ -765,6 +856,9 @@ class NtmifyViewModel(
   fun removeTrack(track: TrackEntity) {
     viewModelScope.launch {
       lastUndoTrack = track
+      if (pendingOrderFlow.value?.playlistId == track.playlistId) {
+        pendingOrderFlow.value = null
+      }
       withContext(Dispatchers.IO) { playlistRepository.removeTrack(track) }
       playbackController.removeQueueItem(track.id)
       _events.tryEmit(UiEvent.TrackRemoved(track))
@@ -780,6 +874,9 @@ class NtmifyViewModel(
     val track = lastUndoTrack ?: return
     lastUndoTrack = null
     viewModelScope.launch {
+      if (pendingOrderFlow.value?.playlistId == track.playlistId) {
+        pendingOrderFlow.value = null
+      }
       val restoredId = withContext(Dispatchers.IO) { playlistRepository.restoreTrack(track) }
       val restoredTrack = track.copy(id = restoredId)
       if (uiState.value.activePlaylist?.id == track.playlistId) {
@@ -810,6 +907,7 @@ class NtmifyViewModel(
         setNasTargetPlaylist(null)
       }
       if (wasActive) {
+        pendingOrderFlow.value = null
         backgroundRescanJob?.cancel()
         hasNotifiedAllUnavailable = false
         playbackController.loadQueue(emptyList(), playWhenReady = false)
@@ -1010,6 +1108,9 @@ class NtmifyViewModel(
       }
 
       if ((report.tracksAdded > 0 || report.tracksRemoved > 0 || report.tracksUpdated > 0) && isActivePlaylist) {
+        if (pendingOrderFlow.value?.playlistId == playlistId) {
+          pendingOrderFlow.value = null
+        }
         val activeFilter = appliedFilterFlow.value
         val activeQueue = filterTracks(report.updatedQueue, activeFilter)
         val anchor = activeTrackId?.takeIf { id -> activeQueue.any { it.id == id } }
@@ -1119,6 +1220,9 @@ class NtmifyViewModel(
           }
 
         if (uiState.value.activePlaylist?.id == playlistId) {
+          if (pendingOrderFlow.value?.playlistId == playlistId) {
+            pendingOrderFlow.value = null
+          }
           val activeFilter = appliedFilterFlow.value
           val activeQueue = filterTracks(report.updatedQueue, activeFilter)
           val curId = playbackController.state.value.currentTrackId
@@ -1155,8 +1259,15 @@ class NtmifyViewModel(
     }
   }
 
+  fun toggleLyricsEnabled() {
+    lyricsEnabledFlow.update { !it }
+  }
+
   fun toggleFullscreen() {
-    fullscreenFlow.update { !it }
+    val next = !uiState.value.isFullscreen
+    viewModelScope.launch {
+      preferencesRepository.setFullscreen(next)
+    }
   }
 
   fun dismissPlaybackError() = playbackController.clearError()

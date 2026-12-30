@@ -9,17 +9,21 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -55,8 +59,6 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -99,6 +101,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -183,6 +186,7 @@ fun PlayerAndQueuePane(
   }
 
   val isTv = rememberIsTelevision()
+  val lyricsEnabled = uiState.lyricsEnabled
   var showLyrics by remember { mutableStateOf(false) }
   var showTrackInfo by remember { mutableStateOf(false) }
   var focusInfoCardOnOpen by remember { mutableStateOf(false) }
@@ -192,6 +196,12 @@ fun PlayerAndQueuePane(
     runCatching { infoButtonFocusRequester.requestFocus() }.isSuccess
   }
 
+  LaunchedEffect(lyricsEnabled) {
+    if (!lyricsEnabled && showLyrics) {
+      showLyrics = false
+    }
+  }
+
   LaunchedEffect(uiState.currentTrack?.id) {
     if (uiState.currentTrack == null) {
       showTrackInfo = false
@@ -199,11 +209,11 @@ fun PlayerAndQueuePane(
     }
   }
 
-  LaunchedEffect(events, uiState.currentTrack?.id) {
+  LaunchedEffect(events, uiState.currentTrack?.id, lyricsEnabled) {
     events.collect { event ->
       when (event) {
         UiEvent.RemoteMenuTap -> {
-          if (uiState.currentTrack != null) {
+          if (uiState.currentTrack != null && lyricsEnabled) {
             val openingLyrics = !showLyrics
             showLyrics = openingLyrics
             if (openingLyrics && showTrackInfo) {
@@ -288,8 +298,9 @@ fun PlayerAndQueuePane(
           uiState = uiState,
           progressFlow = progressFlow,
           lyricsFlow = lyricsFlow,
-          showLyrics = showLyrics,
-          onToggleLyrics = { showLyrics = !showLyrics },
+          lyricsEnabled = lyricsEnabled,
+          showLyrics = showLyrics && lyricsEnabled,
+          onToggleLyrics = { if (lyricsEnabled) showLyrics = !showLyrics },
           showTrackInfo = showTrackInfo,
           focusInfoCardOnOpen = focusInfoCardOnOpen,
           onSetShowTrackInfo = { visible, focusCard ->
@@ -335,8 +346,9 @@ fun PlayerAndQueuePane(
             uiState = uiState,
             progressFlow = progressFlow,
             lyricsFlow = lyricsFlow,
-            showLyrics = showLyrics,
-            onToggleLyrics = { showLyrics = !showLyrics },
+            lyricsEnabled = lyricsEnabled,
+            showLyrics = showLyrics && lyricsEnabled,
+            onToggleLyrics = { if (lyricsEnabled) showLyrics = !showLyrics },
             showTrackInfo = showTrackInfo,
             onSetShowTrackInfo = { visible, focusCard ->
               focusInfoCardOnOpen = visible && focusCard
@@ -456,6 +468,7 @@ private fun NowPlayingStage(
   uiState: NtmifyUiState,
   progressFlow: StateFlow<PlaybackProgress>,
   lyricsFlow: StateFlow<ParsedLyrics>,
+  lyricsEnabled: Boolean,
   showLyrics: Boolean,
   onToggleLyrics: () -> Unit,
   showTrackInfo: Boolean,
@@ -568,7 +581,7 @@ private fun NowPlayingStage(
           .then(moveRightHandler)
           .clip(RoundedCornerShape(10.dp))
           .tvFocusRing(RoundedCornerShape(10.dp))
-          .clickable(enabled = track != null) { onToggleLyrics() }
+          .clickable(enabled = track != null && lyricsEnabled) { onToggleLyrics() }
           .padding(horizontal = 8.dp, vertical = 4.dp)
           .testTag("track_metadata_lyrics_toggle"),
     ) {
@@ -602,7 +615,7 @@ private fun NowPlayingStage(
           )
         }
       }
-      if (!showLyrics) {
+      if (!showLyrics && lyricsEnabled) {
         LiveLyricCaption(
           lyricsFlow = lyricsFlow,
           progressFlow = progressFlow,
@@ -861,6 +874,7 @@ private fun TrackInfoCard(
   modifier: Modifier = Modifier,
 ) {
   val lyrics by lyricsFlow.collectAsStateWithLifecycle()
+  var isCardFocused by remember { mutableStateOf(false) }
   val locationText = formatTrackLocation(track)
   val codecText = formatAudioCodec(track.fileName, audioFormat)
   val sizeText =
@@ -882,19 +896,25 @@ private fun TrackInfoCard(
     modifier =
       modifier
         .focusRequester(focusRequester)
+        .onFocusChanged { isCardFocused = it.isFocused }
         .tvFocusRing(RoundedCornerShape(16.dp))
         .onPreviewKeyEvent { ev ->
-          if (
-            ev.type == KeyEventType.KeyDown &&
-              (ev.key == Key.DirectionCenter ||
-                ev.key == Key.Enter ||
-                ev.key == Key.NumPadEnter ||
-                ev.key == Key.Back ||
-                ev.key == Key.Escape)
-          ) {
-            onDismiss()
-            true
-          } else false
+          if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+          when (ev.key) {
+            Key.Back, Key.Escape -> {
+              onDismiss()
+              true
+            }
+            Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+              if (isCardFocused) {
+                onDismiss()
+                true
+              } else {
+                false
+              }
+            }
+            else -> false
+          }
         }
         .clickable(onClick = onDismiss)
         .focusable()
@@ -969,6 +989,7 @@ private fun CompactNowPlayingStage(
   uiState: NtmifyUiState,
   progressFlow: StateFlow<PlaybackProgress>,
   lyricsFlow: StateFlow<ParsedLyrics>,
+  lyricsEnabled: Boolean,
   showLyrics: Boolean,
   onToggleLyrics: () -> Unit,
   showTrackInfo: Boolean,
@@ -1099,7 +1120,7 @@ private fun CompactNowPlayingStage(
             Modifier.fillMaxWidth()
               .clip(RoundedCornerShape(10.dp))
               .tvFocusRing(RoundedCornerShape(10.dp))
-              .clickable(enabled = track != null) { onToggleLyrics() }
+              .clickable(enabled = track != null && lyricsEnabled) { onToggleLyrics() }
               .padding(horizontal = 8.dp, vertical = 4.dp)
               .testTag("compact_metadata_lyrics_toggle"),
         ) {
@@ -1133,7 +1154,7 @@ private fun CompactNowPlayingStage(
               )
             }
           }
-          if (!showLyrics) {
+          if (!showLyrics && lyricsEnabled) {
             LiveLyricCaption(
               lyricsFlow = lyricsFlow,
               progressFlow = progressFlow,
@@ -1575,8 +1596,13 @@ private fun RandomizedQueueSection(
   val currentRowFocusRequester = remember { FocusRequester() }
   val acceleratedFocusRequester = remember { FocusRequester() }
   val queueHoldAnchorRequester = remember { FocusRequester() }
-  val bottomFadePx = with(LocalDensity.current) { 52.dp.roundToPx() }
+  val density = LocalDensity.current
+  val bottomFadePx = with(density) { 52.dp.roundToPx() }
   var playlistMenuExpanded by remember { mutableStateOf(false) }
+  var selectorWidthPx by remember { mutableIntStateOf(0) }
+  var headerHeightPx by remember { mutableIntStateOf(0) }
+  val selectedPlaylistFocusRequester = remember { FocusRequester() }
+  var lastPlaylistId by remember { mutableStateOf(uiState.activePlaylist?.id) }
   var focusedQueueIndex by remember { mutableIntStateOf(-1) }
   var holdDirection by remember { mutableIntStateOf(0) }
   var fastScrollIndex by remember { mutableIntStateOf(-1) }
@@ -1735,17 +1761,23 @@ private fun RandomizedQueueSection(
     }
   }
 
-  LaunchedEffect(uiState.scrollToTopTrigger, firstTrackId) {
-    if (uiState.scrollToTopTrigger > 0 && displayTracks.isNotEmpty()) {
+  LaunchedEffect(uiState.scrollToTopTrigger, uiState.activePlaylist?.id, firstTrackId) {
+    val currentPlaylistId = uiState.activePlaylist?.id
+    val playlistChanged = currentPlaylistId != null && currentPlaylistId != lastPlaylistId
+    if (playlistChanged) {
+      lastPlaylistId = currentPlaylistId
+    }
+    if ((uiState.scrollToTopTrigger > 0 || playlistChanged) && displayTracks.isNotEmpty() && uiState.isReady) {
       val idx = if (currentTrackId != null) displayTracks.indexOfFirst { it.id == currentTrackId } else 0
       val safeIdx = if (idx <= 0) 0 else (idx - 1).coerceAtLeast(0)
       listState.scrollToItem(safeIdx)
     }
   }
 
-  // Keep the queue list aligned with the currently playing song whenever it changes OR list order refreshes
-  // (keying on first/last track ID fixes cold-launch races where currentTrackId briefly matched an old index near 700).
-  LaunchedEffect(currentTrackId, displayTracks.size, firstTrackId, lastTrackId) {
+  // Keep the queue list aligned with the currently playing song whenever it changes OR list order refreshes.
+  // Gated on uiState.isReady so cold-launch / playlist switches never flash or scroll to a stale index.
+  LaunchedEffect(uiState.isReady, currentTrackId, displayTracks.size, firstTrackId, lastTrackId) {
+    if (!uiState.isReady || displayTracks.isEmpty()) return@LaunchedEffect
     val targetId = currentTrackId ?: return@LaunchedEffect
     val idx = displayTracks.indexOfFirst { it.id == targetId }
     if (idx >= 0) {
@@ -1784,38 +1816,37 @@ private fun RandomizedQueueSection(
     }
   }
 
-  Column(modifier = modifier.background(MaterialTheme.colorScheme.surfaceContainerLowest)) {
-    // Queue header: playlist switcher + randomize button
-    Row(
-      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      Box(modifier = Modifier.weight(1f)) {
-        PlaylistSelectorChip(
-          activeName = uiState.activePlaylist?.name ?: "Playlist",
-          visibleTrackCount = displayTracks.size,
-          totalTrackCount = uiState.queueTracks.size,
-          isPlaybackFiltered = uiState.appliedPlaybackFilter.isNotBlank(),
-          hasPendingFilter = uiState.hasUnappliedFilter,
-          onClick = { playlistMenuExpanded = true },
-          onMoveLeftFromQueue = onMoveLeftFromQueue,
-        )
-        DropdownMenu(
-          expanded = playlistMenuExpanded,
-          onDismissRequest = { playlistMenuExpanded = false },
+  LaunchedEffect(playlistMenuExpanded) {
+    if (playlistMenuExpanded && isTv) {
+      withFrameNanos {}
+      runCatching { selectedPlaylistFocusRequester.requestFocus() }
+    }
+  }
+
+  Box(modifier = modifier.background(MaterialTheme.colorScheme.surfaceContainerLowest)) {
+    Column(modifier = Modifier.fillMaxSize()) {
+      // Queue header: playlist switcher + randomize button
+      Row(
+        modifier =
+          Modifier.fillMaxWidth()
+            .onSizeChanged { headerHeightPx = it.height }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Box(
+          modifier = Modifier.weight(1f).onSizeChanged { selectorWidthPx = it.width },
         ) {
-          uiState.playlists.forEach { playlist: PlaylistSummary ->
-            DropdownMenuItem(
-              text = { Text("${playlist.name} (${playlist.trackCount})") },
-              onClick = {
-                playlistMenuExpanded = false
-                onSelectPlaylist(playlist.id)
-              },
-            )
-          }
+          PlaylistSelectorChip(
+            activeName = uiState.activePlaylist?.name ?: "Playlist",
+            visibleTrackCount = displayTracks.size,
+            totalTrackCount = uiState.queueTracks.size,
+            isPlaybackFiltered = uiState.appliedPlaybackFilter.isNotBlank(),
+            hasPendingFilter = uiState.hasUnappliedFilter,
+            onClick = { playlistMenuExpanded = !playlistMenuExpanded },
+            onMoveLeftFromQueue = onMoveLeftFromQueue,
+          )
         }
-      }
 
       FilledTonalButton(
         onClick = onRerandomize,
@@ -2070,6 +2101,109 @@ private fun RandomizedQueueSection(
                 )
               )
         )
+      }
+    }
+    }
+
+    if (playlistMenuExpanded) {
+      BackHandler(enabled = true) { playlistMenuExpanded = false }
+      Box(
+        modifier =
+          Modifier.fillMaxSize()
+            .clickable(
+              indication = null,
+              interactionSource = remember { MutableInteractionSource() },
+            ) {
+              playlistMenuExpanded = false
+            }
+      )
+      val topOffsetDp = (with(density) { headerHeightPx.toDp() } - 4.dp).coerceAtLeast(0.dp)
+      val minMenuWidthDp = with(density) { selectorWidthPx.toDp() }.coerceAtLeast(160.dp)
+      val activePlaylistId = uiState.activePlaylist?.id
+      val focusTargetPlaylistId =
+        uiState.playlists.firstOrNull { it.id == activePlaylistId }?.id
+          ?: uiState.playlists.firstOrNull()?.id
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 6.dp,
+        shadowElevation = 8.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        modifier =
+          Modifier.align(Alignment.TopStart)
+            .padding(start = 12.dp, end = 12.dp, top = topOffsetDp, bottom = 12.dp)
+            .widthIn(min = minMenuWidthDp)
+            .width(IntrinsicSize.Max)
+            .heightIn(max = 360.dp)
+            .testTag("playlist_selector_menu"),
+      ) {
+        Column(
+          modifier =
+            Modifier.focusGroup()
+              .verticalScroll(rememberScrollState())
+              .padding(vertical = 4.dp),
+        ) {
+          uiState.playlists.forEach { playlist: PlaylistSummary ->
+            val isSelected = playlist.id == activePlaylistId
+            val isFocusTarget = playlist.id == focusTargetPlaylistId
+            val countText =
+              "${playlist.trackCount} ${if (playlist.trackCount == 1) "track" else "tracks"}"
+            Row(
+              modifier =
+                Modifier.fillMaxWidth()
+                  .then(
+                    if (isFocusTarget) Modifier.focusRequester(selectedPlaylistFocusRequester)
+                    else Modifier
+                  )
+                  .padding(horizontal = 6.dp, vertical = 2.dp)
+                  .clip(RoundedCornerShape(8.dp))
+                  .background(
+                    if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
+                    else Color.Transparent
+                  )
+                  .tvFocusRing(RoundedCornerShape(8.dp))
+                  .clickable {
+                    playlistMenuExpanded = false
+                    onSelectPlaylist(playlist.id)
+                  }
+                  .heightIn(min = 48.dp)
+                  .padding(horizontal = 10.dp, vertical = 6.dp)
+                  .testTag("playlist_menu_item_${playlist.id}"),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = playlist.name,
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                  color =
+                    if (isSelected) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurface,
+                  maxLines = 1,
+                  softWrap = false,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text = countText,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  softWrap = false,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              if (isSelected) {
+                Icon(
+                  imageVector = Icons.Rounded.Check,
+                  contentDescription = "Selected playlist",
+                  tint = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(16.dp),
+                )
+              }
+            }
+          }
+        }
       }
     }
   }

@@ -16,6 +16,7 @@
     <string name="action_manual_host">Connect by IP</string>
     <string name="action_theme_toggle">Switch theme</string>
     <string name="action_lyrics">Timed lyrics</string>
+    <string name="action_toggle_lyrics">Show lyrics</string>
     <string name="action_manage_folders">Manage sources</string>
     <string name="action_fullscreen">Toggle fullscreen</string>
     <string name="empty_playlist_title">No playlists yet</string>

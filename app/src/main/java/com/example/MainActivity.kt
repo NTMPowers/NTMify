@@ -35,7 +35,7 @@ import com.example.ui.theme.NtmifyTheme
 
 class MainActivity : ComponentActivity() {
 
-  private var fullscreenActive: Boolean = true
+  private var fullscreenActive: Boolean? = null
   private var keepScreenOnActive: Boolean = false
   private var activityResumed: Boolean = false
   private var screenWakeLock: PowerManager.WakeLock? = null
@@ -81,10 +81,6 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-    applyFullscreen(true)
-    window.decorView.post {
-      if (!isDestroyed && !isFinishing) applyFullscreen(fullscreenActive)
-    }
 
     app = application as NtmifyApplication
 
@@ -112,10 +108,11 @@ class MainActivity : ComponentActivity() {
 
       // Sync true game/video-style immersive fullscreen with ViewModel state
       LaunchedEffect(uiState.isFullscreen) {
-        fullscreenActive = uiState.isFullscreen
-        applyFullscreen(uiState.isFullscreen)
+        val enabled = uiState.isFullscreen
+        fullscreenActive = enabled
+        applyFullscreen(enabled)
         window.decorView.post {
-          if (!isDestroyed && !isFinishing) applyFullscreen(fullscreenActive)
+          if (!isDestroyed && !isFinishing) fullscreenActive?.let { applyFullscreen(it) }
         }
       }
 
@@ -155,9 +152,9 @@ class MainActivity : ComponentActivity() {
       app.playbackController.reconnectIfNeeded()
     }
     applyKeepScreenOn(keepScreenOnActive, renewWakeLock = true)
-    applyFullscreen(fullscreenActive)
+    fullscreenActive?.let { applyFullscreen(it) }
     window.decorView.post {
-      if (!isDestroyed && !isFinishing) applyFullscreen(fullscreenActive)
+      if (!isDestroyed && !isFinishing) fullscreenActive?.let { applyFullscreen(it) }
     }
   }
 
@@ -205,7 +202,7 @@ class MainActivity : ComponentActivity() {
     super.onWindowFocusChanged(hasFocus)
     if (hasFocus) {
       applyKeepScreenOn(keepScreenOnActive, renewWakeLock = false)
-      applyFullscreen(fullscreenActive)
+      fullscreenActive?.let { applyFullscreen(it) }
     }
   }
 

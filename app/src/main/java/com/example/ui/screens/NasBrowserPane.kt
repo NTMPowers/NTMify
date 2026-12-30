@@ -7,6 +7,8 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
@@ -39,6 +41,7 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
@@ -47,7 +50,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -61,6 +63,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -76,15 +79,18 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -1715,25 +1721,101 @@ private fun TargetPlaylistActionBar(
         Icon(Icons.Rounded.ArrowDropDown, contentDescription = "Choose target playlist")
       }
 
+      val density = LocalDensity.current
       DropdownMenu(
         expanded = targetMenuExpanded,
         onDismissRequest = { targetMenuExpanded = false },
+        shape = RoundedCornerShape(12.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 6.dp,
+        shadowElevation = 8.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        modifier = Modifier.heightIn(max = 360.dp),
       ) {
-        DropdownMenuItem(
-          text = { Text("New playlist") },
-          onClick = {
-            targetMenuExpanded = false
-            onSelectTargetPlaylist(null)
-          },
-        )
-        playlists.forEach { playlist ->
-          DropdownMenuItem(
-            text = { Text("Update \"${playlist.name}\"") },
-            onClick = {
-              targetMenuExpanded = false
-              onSelectTargetPlaylist(playlist.id)
-            },
-          )
+        CompositionLocalProvider(LocalDensity provides density) {
+          val newSelected = targetPlaylist == null
+          Row(
+            modifier =
+              Modifier.fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 2.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(
+                  if (newSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
+                  else Color.Transparent
+                )
+                .tvFocusRing(RoundedCornerShape(8.dp))
+                .clickable {
+                  targetMenuExpanded = false
+                  onSelectTargetPlaylist(null)
+                }
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Text(
+              text = "New playlist",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = if (newSelected) FontWeight.SemiBold else FontWeight.Medium,
+              color =
+                if (newSelected) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurface,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+            )
+            if (newSelected) {
+              Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(16.dp),
+              )
+            }
+          }
+          playlists.forEach { playlist ->
+            val isSelected = targetPlaylist?.id == playlist.id
+            Row(
+              modifier =
+                Modifier.fillMaxWidth()
+                  .padding(horizontal = 6.dp, vertical = 2.dp)
+                  .clip(RoundedCornerShape(8.dp))
+                  .background(
+                    if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
+                    else Color.Transparent
+                  )
+                  .tvFocusRing(RoundedCornerShape(8.dp))
+                  .clickable {
+                    targetMenuExpanded = false
+                    onSelectTargetPlaylist(playlist.id)
+                  }
+                  .heightIn(min = 48.dp)
+                  .padding(horizontal = 12.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "Update \"${playlist.name}\"",
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                  color =
+                    if (isSelected) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurface,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              if (isSelected) {
+                Icon(
+                  imageVector = Icons.Rounded.Check,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(16.dp),
+                )
+              }
+            }
+          }
         }
       }
     }

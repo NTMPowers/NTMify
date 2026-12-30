@@ -181,4 +181,109 @@ class LyricsLayoutStabilityRobolectricTest {
   fun compactPortraitLayout_artworkAndLyricsHeightStayIdenticalAcrossClearsAndLongLines() {
     assertArtworkBoundsStableAcrossTimestamps()
   }
+
+  @Test
+  @Config(qualifiers = "w1280dp-h720dp-mdpi")
+  fun lyricsDisabled_hidesCaptionAndInfoCardSwitchTogglesLyrics() {
+    val parsed = LyricsParser.parse(sampleLyricsRaw)
+    val track =
+      TrackEntity(
+        id = 1L,
+        playlistId = 1L,
+        smbUri = "file:///storage/emulated/0/Music/harbour.flac",
+        host = "primary",
+        port = 0,
+        shareName = "Internal storage",
+        relativePath = "Music/harbour.flac",
+        fileName = "harbour.flac",
+        title = "Harbour Dawn",
+        artist = "Nordic Echo",
+        album = "Morning Light",
+        hasTagTitle = true,
+        hasTagArtist = true,
+        durationMs = 180_000L,
+        fileSizeBytes = 12_000_000L,
+        artworkPath = null,
+        originalOrder = 0,
+        playOrder = 0,
+        sourceType = SourceType.LOCAL.name,
+        sourceId = "primary",
+      )
+    val uiState =
+      NtmifyUiState(
+        playlists =
+          listOf(
+            PlaylistSummary(
+              id = 1L,
+              name = "Demo",
+              sourceLabel = "Local",
+              isRandomMode = true,
+              createdAt = 0L,
+              trackCount = 1,
+            ),
+          ),
+        activePlaylist =
+          PlaylistEntity(
+            id = 1L,
+            name = "Demo",
+            sourceLabel = "Local",
+            isRandomMode = true,
+          ),
+        queueTracks = listOf(track),
+        filteredQueueTracks = listOf(track),
+        currentTrack = track,
+        playback =
+          PlaybackState(
+            isConnected = true,
+            isPlaying = true,
+            playWhenReady = true,
+            currentTrackId = 1L,
+          ),
+        lyricsEnabled = false,
+        isReady = true,
+      )
+
+    composeTestRule.setContent {
+      NtmifyTheme(darkTheme = false) {
+        PlayerAndQueuePane(
+          uiState = uiState,
+          progressFlow = MutableStateFlow(PlaybackProgress(positionMs = 10_500L, durationMs = 180_000L)),
+          lyricsFlow = MutableStateFlow(parsed),
+          onSelectPlaylist = {},
+          onPlayTrack = {},
+          onTogglePlayPause = {},
+          onSkipNext = {},
+          onSkipPrevious = {},
+          onSeekTo = {},
+          onRerandomize = {},
+          onToggleRandomMode = {},
+          onCycleRepeat = {},
+          onRemoveTrack = {},
+          onRemoveCurrentTrack = {},
+          onSearchQueryChange = {},
+          onCommitSearchFilter = {},
+          onClearSearchFilter = {},
+          onBrowseNasClick = {},
+        )
+      }
+    }
+
+    composeTestRule.waitForIdle()
+    assertTrue(composeTestRule.onAllNodesWithTag("live_lyric_caption").fetchSemanticsNodes().isEmpty())
+
+    composeTestRule.onNodeWithTag("track_metadata_lyrics_toggle").performClick()
+    composeTestRule.waitForIdle()
+    assertTrue(composeTestRule.onAllNodesWithTag("synced_lyrics_panel").fetchSemanticsNodes().isEmpty())
+
+    composeTestRule.onNodeWithTag("track_info_button").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithText(parsed.syncLevel.label).assertIsDisplayed()
+    assertTrue(composeTestRule.onAllNodesWithTag("toggle_lyrics_switch").fetchSemanticsNodes().isEmpty())
+
+    // Verify styled playlist selector dropdown opens and shows matching item
+    composeTestRule.onNodeWithTag("playlist_selector_button").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("playlist_selector_menu").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("playlist_menu_item_1").assertIsDisplayed()
+  }
 }

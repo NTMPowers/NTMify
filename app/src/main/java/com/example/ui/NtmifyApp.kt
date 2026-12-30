@@ -390,6 +390,29 @@ fun NtmifyApp(
                         }
                       }
                       IconButton(
+                        onClick = { viewModel.toggleLyricsEnabled() },
+                        modifier =
+                          Modifier.onPreviewKeyEvent { ev ->
+                              if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionRight) {
+                                onDpadRightFromRail()
+                              } else false
+                            }
+                            .tvFocusRing(RoundedCornerShape(24.dp))
+                            .testTag("rail_lyrics_toggle"),
+                      ) {
+                        Icon(
+                          painter =
+                            painterResource(
+                              if (uiState.lyricsEnabled) R.drawable.ic_lyrics
+                              else R.drawable.ic_lyrics_off
+                            ),
+                          contentDescription = stringResource(R.string.action_toggle_lyrics),
+                          tint =
+                            if (uiState.lyricsEnabled) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                      }
+                      IconButton(
                         onClick = { viewModel.toggleKeepScreenOn() },
                         modifier =
                           Modifier.onPreviewKeyEvent { ev ->
@@ -474,38 +497,59 @@ fun NtmifyApp(
                 title = { Text(stringResource(R.string.app_name)) },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
                 actions = {
-                  if (!isTv) {
+                  Row(
+                    horizontalArrangement = Arrangement.spacedBy((-12).dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                    if (!isTv) {
+                      IconButton(
+                        onClick = { viewModel.toggleFullscreen() },
+                        modifier = Modifier.testTag("fullscreen_toggle_button"),
+                      ) {
+                        Icon(
+                          painter = painterResource(R.drawable.ic_fullscreen),
+                          contentDescription = stringResource(R.string.action_fullscreen),
+                          tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                      }
+                    }
                     IconButton(
-                      onClick = { viewModel.toggleFullscreen() },
-                      modifier = Modifier.testTag("fullscreen_toggle_button"),
+                      onClick = { viewModel.toggleLyricsEnabled() },
+                      modifier = Modifier.testTag("top_lyrics_toggle"),
                     ) {
                       Icon(
-                        painter = painterResource(R.drawable.ic_fullscreen),
-                        contentDescription = stringResource(R.string.action_fullscreen),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        painter =
+                          painterResource(
+                            if (uiState.lyricsEnabled) R.drawable.ic_lyrics
+                            else R.drawable.ic_lyrics_off
+                          ),
+                        contentDescription = stringResource(R.string.action_toggle_lyrics),
+                        tint =
+                          if (uiState.lyricsEnabled) MaterialTheme.colorScheme.primary
+                          else MaterialTheme.colorScheme.onSurfaceVariant,
                       )
                     }
-                  }
-                  IconButton(
-                    onClick = { viewModel.toggleKeepScreenOn() },
-                    modifier = Modifier.testTag("top_keep_screen_on"),
-                  ) {
-                    Icon(
-                      painter = painterResource(R.drawable.ic_brightness_high),
-                      contentDescription = stringResource(R.string.action_keep_screen_on),
-                      tint =
-                        if (uiState.preferences.keepScreenOnWhilePlaying) MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                  }
-                  IconButton(
-                    onClick = { viewModel.toggleTheme(isDark) },
-                    modifier = Modifier.testTag("theme_toggle_button"),
-                  ) {
-                    Icon(
-                      painter = painterResource(if (isDark) R.drawable.ic_light_mode else R.drawable.ic_dark_mode),
-                      contentDescription = stringResource(R.string.action_theme_toggle),
-                    )
+                    IconButton(
+                      onClick = { viewModel.toggleKeepScreenOn() },
+                      modifier = Modifier.testTag("top_keep_screen_on"),
+                    ) {
+                      Icon(
+                        painter = painterResource(R.drawable.ic_brightness_high),
+                        contentDescription = stringResource(R.string.action_keep_screen_on),
+                        tint =
+                          if (uiState.preferences.keepScreenOnWhilePlaying) MaterialTheme.colorScheme.primary
+                          else MaterialTheme.colorScheme.onSurfaceVariant,
+                      )
+                    }
+                    IconButton(
+                      onClick = { viewModel.toggleTheme(isDark) },
+                      modifier = Modifier.testTag("theme_toggle_button"),
+                    ) {
+                      Icon(
+                        painter = painterResource(if (isDark) R.drawable.ic_light_mode else R.drawable.ic_dark_mode),
+                        contentDescription = stringResource(R.string.action_theme_toggle),
+                      )
+                    }
                   }
                 },
               )
@@ -594,38 +638,59 @@ fun NtmifyApp(
                       .padding(start = 12.dp)
                       .testTag("fullscreen_app_title"),
                 )
-                if (!isTv) {
+                Row(
+                  horizontalArrangement = Arrangement.spacedBy((-12).dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  if (!isTv) {
+                    IconButton(
+                      onClick = { viewModel.toggleFullscreen() },
+                      modifier = Modifier.testTag("fullscreen_toggle_button"),
+                    ) {
+                      Icon(
+                        painter = painterResource(R.drawable.ic_fullscreen_exit),
+                        contentDescription = stringResource(R.string.action_fullscreen),
+                        tint = MaterialTheme.colorScheme.primary,
+                      )
+                    }
+                  }
                   IconButton(
-                    onClick = { viewModel.toggleFullscreen() },
-                    modifier = Modifier.testTag("fullscreen_toggle_button"),
+                    onClick = { viewModel.toggleLyricsEnabled() },
+                    modifier = Modifier.testTag("top_lyrics_toggle"),
                   ) {
                     Icon(
-                      painter = painterResource(R.drawable.ic_fullscreen_exit),
-                      contentDescription = stringResource(R.string.action_fullscreen),
-                      tint = MaterialTheme.colorScheme.primary,
+                      painter =
+                        painterResource(
+                          if (uiState.lyricsEnabled) R.drawable.ic_lyrics
+                          else R.drawable.ic_lyrics_off
+                        ),
+                      contentDescription = stringResource(R.string.action_toggle_lyrics),
+                      tint =
+                        if (uiState.lyricsEnabled) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                   }
-                }
-                IconButton(
-                  onClick = { viewModel.toggleKeepScreenOn() },
-                  modifier = Modifier.testTag("top_keep_screen_on"),
-                ) {
-                  Icon(
-                    painter = painterResource(R.drawable.ic_brightness_high),
-                    contentDescription = stringResource(R.string.action_keep_screen_on),
-                    tint =
-                      if (uiState.preferences.keepScreenOnWhilePlaying) MaterialTheme.colorScheme.primary
-                      else MaterialTheme.colorScheme.onSurfaceVariant,
-                  )
-                }
-                IconButton(
-                  onClick = { viewModel.toggleTheme(isDark) },
-                  modifier = Modifier.testTag("theme_toggle_button"),
-                ) {
-                  Icon(
-                    painter = painterResource(if (isDark) R.drawable.ic_light_mode else R.drawable.ic_dark_mode),
-                    contentDescription = stringResource(R.string.action_theme_toggle),
-                  )
+                  IconButton(
+                    onClick = { viewModel.toggleKeepScreenOn() },
+                    modifier = Modifier.testTag("top_keep_screen_on"),
+                  ) {
+                    Icon(
+                      painter = painterResource(R.drawable.ic_brightness_high),
+                      contentDescription = stringResource(R.string.action_keep_screen_on),
+                      tint =
+                        if (uiState.preferences.keepScreenOnWhilePlaying) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                  IconButton(
+                    onClick = { viewModel.toggleTheme(isDark) },
+                    modifier = Modifier.testTag("theme_toggle_button"),
+                  ) {
+                    Icon(
+                      painter = painterResource(if (isDark) R.drawable.ic_light_mode else R.drawable.ic_dark_mode),
+                      contentDescription = stringResource(R.string.action_theme_toggle),
+                    )
+                  }
                 }
               }
             }

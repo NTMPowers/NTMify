@@ -25,6 +25,7 @@ enum class RepeatModePref {
 data class UserPreferences(
   val themeMode: ThemeMode = ThemeMode.SYSTEM,
   val keepScreenOnWhilePlaying: Boolean = false,
+  val isFullscreen: Boolean = true,
   val repeatMode: RepeatModePref = RepeatModePref.ALL,
   val activePlaylistId: Long? = null,
   val lastTrackId: Long? = null,
@@ -38,6 +39,7 @@ class UserPreferencesRepository(private val context: Context) {
   private object Keys {
     val THEME_MODE = stringPreferencesKey("theme_mode")
     val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
+    val IS_FULLSCREEN = booleanPreferencesKey("is_fullscreen")
     val REPEAT_MODE = intPreferencesKey("repeat_mode")
     val ACTIVE_PLAYLIST_ID = longPreferencesKey("active_playlist_id")
     val LAST_TRACK_ID = longPreferencesKey("last_track_id")
@@ -57,6 +59,7 @@ class UserPreferencesRepository(private val context: Context) {
       UserPreferences(
         themeMode = theme,
         keepScreenOnWhilePlaying = prefs[Keys.KEEP_SCREEN_ON] ?: false,
+        isFullscreen = prefs[Keys.IS_FULLSCREEN] ?: true,
         repeatMode = repeat,
         activePlaylistId = playlistId,
         lastTrackId = lastTrackId,
@@ -70,6 +73,10 @@ class UserPreferencesRepository(private val context: Context) {
 
   suspend fun setKeepScreenOn(enabled: Boolean) {
     context.dataStore.edit { it[Keys.KEEP_SCREEN_ON] = enabled }
+  }
+
+  suspend fun setFullscreen(enabled: Boolean) {
+    context.dataStore.edit { it[Keys.IS_FULLSCREEN] = enabled }
   }
 
   suspend fun setRepeatMode(mode: RepeatModePref) {
